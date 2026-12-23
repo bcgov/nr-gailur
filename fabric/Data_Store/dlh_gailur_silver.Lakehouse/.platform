@@ -1,0 +1,12 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Lakehouse",
+    "displayName": "dlh_gailur_silver",
+    "description": "GAILUR validated document evidence, source locations and business relationships."
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "8441027b-4d7a-43ad-9b3c-c155db7bdcc3"
+  }
+}
