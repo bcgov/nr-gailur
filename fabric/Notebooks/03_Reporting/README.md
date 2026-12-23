@@ -1,3 +1,3 @@
 # Report drafting
 
-These notebooks would prepare the Status and First Nation consultation sections in an editable report copy. They would preserve existing content and flag unsupported statements for human review.
+These notebooks would draft Status and First Nation consultation in the first phase, with the goal of covering every report section by the end of the project. They would preserve prefilled content and formatting in an editable report copy and flag unsupported statements for officer review.
