@@ -1,0 +1,12 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Lakehouse",
+    "displayName": "dlh_gailur_gold",
+    "description": "GAILUR section evidence packages, report versions and evaluation results for internal use."
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "89ef8a6d-6b8a-4921-ae0b-b7c92c2fbbbb"
+  }
+}

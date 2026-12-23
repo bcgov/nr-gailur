@@ -1,0 +1,12 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Lakehouse",
+    "displayName": "dlh_gailur_bronze",
+    "description": "GAILUR original case evidence, prefilled templates and approved policy snapshots."
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "3134df55-e526-462d-8204-07d9a136e051"
+  }
+}
