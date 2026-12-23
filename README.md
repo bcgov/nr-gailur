@@ -1,13 +1,13 @@
 # GAILUR: Land Use Report drafting MVP
 
-GAILUR explores how AI could help officers draft two sections of a Land Use Report: **Status** and **First Nation consultation**.
+By the end of the project, GAILUR aims to generate a draft of every section of a Land Use Report for officer review. The first phase focuses on **Status** and **First Nation consultation**.
 
 **Documentation only.** This repository describes a proposed Microsoft Fabric workflow. It contains no executable implementation, deployable items or case data.
 
 ## Proposed workflow
 
 1. The Evidence Preparation Pipeline would organize approved case documents in Microsoft Fabric and link relevant passages to their sources.
-2. A drafting step would use those passages to prepare the two sections in an editable copy of the existing report. It would flag gaps or conflicting evidence for review.
+2. A drafting step would use those passages to draft each section in scope, starting with Status and First Nation consultation. It would preserve prefilled content and formatting in an editable copy of the report and flag gaps or conflicting evidence for review.
 3. An officer would check the draft against the source documents, correct it and decide what to retain. The proposed workflow would not make land-use decisions, determine whether consultation is adequate, sign reports or file official records.
 
 ## Explore the proposed Fabric layout
