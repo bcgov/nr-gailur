@@ -1,0 +1,12 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "SQLDatabase",
+    "displayName": "sqldb_gailur_operations",
+    "description": "GAILUR operational execution tracking, logging and recovery."
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "ee46f559-dc12-4995-8e37-4feb8cb8c6bd"
+  }
+}
