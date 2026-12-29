@@ -2,7 +2,7 @@
 
 By the end of the project, GAILUR aims to generate a draft of every section of a Land Use Report for officer review. The first phase focuses on **Status** and **First Nation consultation**.
 
-**Storage definitions only.** This repository contains three lakehouse definitions and an empty Fabric SQL database project. It contains no case data, processing pipelines or user-defined tables.
+This repository contains three lakehouse definitions, an empty Fabric SQL database project and two validation notebooks with a no-data readiness check. It contains no case data, processing pipelines or user-defined tables.
 
 ## Proposed workflow
 

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Notebook",
+    "displayName": "nb_gailur_validate_case",
+    "description": "GAILUR-061 | Validate one scoped capture and its prefill for interactive registration or a trusted pipeline. No live provider."
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "a274dbe1-3d33-44d7-9514-828e252aa5f2"
+  }
+}
