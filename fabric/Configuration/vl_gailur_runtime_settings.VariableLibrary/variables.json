@@ -1,0 +1,29 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/variableLibrary/definition/variables/1.0.0/schema.json",
+  "variables": [
+    {
+      "name": "AllowedCaseIDs",
+      "type": "String",
+      "value": "0306468;1404838;1409694;1415352;1415686",
+      "note": "Exact text IDs separated by semicolons. Empty permits no case. Not an access grant."
+    },
+    {
+      "name": "SharePointCitationBaseUrl",
+      "type": "String",
+      "value": "",
+      "note": "Case citations only. Empty holds link resolution until a destination is approved."
+    },
+    {
+      "name": "MaxSearchRefinements",
+      "type": "Integer",
+      "value": 2,
+      "note": "Additional discovery refinements after mandatory checks, not technical retries."
+    },
+    {
+      "name": "SharePointOutputFolderUrl",
+      "type": "String",
+      "value": "",
+      "note": "Optional manual review-copy destination. Empty holds transfer only. No automatic upload."
+    }
+  ]
+}
