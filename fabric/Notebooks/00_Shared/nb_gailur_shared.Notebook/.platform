@@ -1,0 +1,12 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Notebook",
+    "displayName": "nb_gailur_shared",
+    "description": "Shared validation types and scoped registration helpers. Load once per caller session."
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "8e85c773-3567-4e6f-942d-260f12eb8907"
+  }
+}
