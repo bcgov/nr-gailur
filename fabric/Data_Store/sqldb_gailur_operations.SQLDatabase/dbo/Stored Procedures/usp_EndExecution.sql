@@ -1,0 +1,78 @@
+-- Finish one exact start. Failure and its single controlled error commit together.
+-- A matching terminal replay is read-only. Reconcile any missing acknowledgement before recovery.
+CREATE PROCEDURE [dbo].[usp_EndExecution]
+    @ExecutionRunID NVARCHAR(MAX),
+    @PrincipalRef NVARCHAR(MAX),
+    @ActivityRef NVARCHAR(MAX),
+    @AuthorizationRef NVARCHAR(MAX),
+    @StartedAt DATETIMEOFFSET(6),
+    @OutcomeCode NVARCHAR(MAX),
+    @ReceiptRef NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF @@TRANCOUNT <> 0
+        THROW 51010, 'Use a standalone request.', 1;
+    SET XACT_ABORT ON;
+    BEGIN TRY
+        DECLARE @Status VARCHAR(48) = CASE @OutcomeCode COLLATE Latin1_General_100_BIN2
+            WHEN N'VALIDATED' THEN 'Succeeded' WHEN N'DENIED' THEN 'Rejected'
+            WHEN N'TECHNICAL_FAILURE' THEN 'Failed' WHEN N'INVALID_PREFILL' THEN 'Failed'
+            WHEN N'CANCELLED' THEN 'Failed' END;
+        IF @Status IS NULL OR DATALENGTH(@OutcomeCode) <> 2 * LEN(@OutcomeCode)
+            OR @StartedAt IS NULL OR DATEPART(TZOFFSET, @StartedAt) <> 0
+            OR SUSER_SID() IS NULL OR DATALENGTH(SUSER_SID()) <> 16 OR DATALENGTH(@PrincipalRef) <> 72
+            OR LOWER(@PrincipalRef) COLLATE Latin1_General_100_BIN2 <>
+               LOWER(CONVERT(NVARCHAR(36), CONVERT(UNIQUEIDENTIFIER, SUSER_SID())))
+            OR DATALENGTH(@ExecutionRunID) <> 2 * LEN(@ExecutionRunID)
+            OR DATALENGTH(@ActivityRef) <> 2 * LEN(@ActivityRef)
+            OR DATALENGTH(@AuthorizationRef) <> 2 * LEN(@AuthorizationRef)
+            OR DATALENGTH(@ReceiptRef) > 512 OR DATALENGTH(@ReceiptRef) <> 2 * LEN(@ReceiptRef)
+            OR (@Status = 'Succeeded' AND @ReceiptRef IS NULL)
+            THROW 51011, 'Invalid outcome scope.', 1;
+
+        BEGIN TRANSACTION;
+        DECLARE @Previous VARCHAR(48), @EndedAt DATETIME2(6);
+        SELECT @Previous = Status, @EndedAt = EndedAt
+        FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
+        WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
+          AND ActivityRef = @ActivityRef AND AuthorizationRef = @AuthorizationRef AND StartedAt = @StartedAt;
+        IF @Previous IS NULL
+            THROW 51012, 'Start not confirmed.', 1;
+
+        IF @Previous = 'Running'
+        BEGIN
+            IF EXISTS (SELECT 1 FROM dbo.ExecutionLog WITH (HOLDLOCK) WHERE ExecutionRunID = @ExecutionRunID)
+                THROW 51013, 'Unexpected existing error.', 1;
+            SET @EndedAt = SYSUTCDATETIME();
+            UPDATE dbo.ExecutionRuns
+            SET Status = @Status, OutcomeCode = @OutcomeCode, EndedAt = @EndedAt,
+                FailureCode = CASE WHEN @Status <> 'Succeeded' THEN @OutcomeCode END, ReceiptRef = @ReceiptRef
+            WHERE ExecutionRunID = @ExecutionRunID AND Status = 'Running';
+            IF @@ROWCOUNT <> 1
+                THROW 51014, 'Conditional finish failed.', 1;
+            IF @Status <> 'Succeeded'
+                EXEC dbo.usp_LogError @LogID = @ExecutionRunID, @ExecutionRunID = @ExecutionRunID,
+                    @PrincipalRef = @PrincipalRef, @ErrorCode = @OutcomeCode, @ReadOnly = 0;
+        END;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.ExecutionRuns WHERE ExecutionRunID = @ExecutionRunID
+                       AND Status = @Status AND OutcomeCode = @OutcomeCode
+                       AND ReceiptRef IS NOT DISTINCT FROM @ReceiptRef)
+            THROW 51015, 'Conflicting terminal result.', 1;
+        IF (SELECT COUNT_BIG(*) FROM dbo.ExecutionLog WITH (HOLDLOCK) WHERE ExecutionRunID = @ExecutionRunID)
+                <> CASE WHEN @Status = 'Succeeded' THEN 0 ELSE 1 END
+            OR (@Status <> 'Succeeded' AND NOT EXISTS
+                (SELECT 1 FROM dbo.ExecutionLog WHERE ExecutionRunID = @ExecutionRunID
+                 AND LogID = @ExecutionRunID AND ReportRunID IS NULL
+                 AND ErrorCode = @OutcomeCode AND LoggedAt = @EndedAt))
+            THROW 51016, 'Error state not confirmed.', 1;
+        COMMIT TRANSACTION;
+        SELECT @ExecutionRunID AS ExecutionRunID, @Status AS Status, @EndedAt AS EndedAt;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW 51017, 'Finish not confirmed. Reconcile the original attempt.', 1;
+    END CATCH;
+END;
+GO
