@@ -7,7 +7,7 @@ CREATE TABLE [dbo].[ExecutionRuns]
     [Mode]                  VARCHAR(48)   COLLATE Latin1_General_100_BIN2 NOT NULL,
     [PrincipalRef]          NVARCHAR(256) COLLATE Latin1_General_100_BIN2 NOT NULL,
     [ActivityRef]           NVARCHAR(256) COLLATE Latin1_General_100_BIN2 NOT NULL,
-    [AuthorizationRef]      NVARCHAR(256) COLLATE Latin1_General_100_BIN2 NOT NULL,
+    [AuthorizationRef]      NVARCHAR(256) COLLATE Latin1_General_100_BIN2 NULL,
     [StartedAt]             DATETIME2(6) NOT NULL,
     [EvidenceCaptureID]     NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NULL,
     [ReportRunID]           NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NULL,
@@ -59,8 +59,12 @@ CREATE TABLE [dbo].[ExecutionRuns]
         AND [PrincipalRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([PrincipalRef]) = 2 * LEN([PrincipalRef])
         AND [ActivityRef] LIKE N'[A-Za-z0-9]%' AND [ActivityRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
         AND [ActivityRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([ActivityRef]) = 2 * LEN([ActivityRef])
-        AND [AuthorizationRef] LIKE N'[A-Za-z0-9]%' AND [AuthorizationRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [AuthorizationRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([AuthorizationRef]) = 2 * LEN([AuthorizationRef])
+        -- A fresh metadata listing is technical tracking, not an approval or a recovery grant.
+        AND (([AuthorizationRef] IS NULL AND [Stage] = 'discovery'
+              AND [ParentExecutionRunID] IS NULL AND [RetryOfExecutionRunID] IS NULL)
+             OR ([AuthorizationRef] IS NOT NULL AND [AuthorizationRef] LIKE N'[A-Za-z0-9]%'
+                 AND [AuthorizationRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
+                 AND [AuthorizationRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([AuthorizationRef]) = 2 * LEN([AuthorizationRef])))
         AND ([EvidenceCaptureID] IS NULL OR
              ([EvidenceCaptureID] LIKE N'[A-Za-z0-9]%' AND [EvidenceCaptureID] NOT LIKE N'%[^A-Za-z0-9_-]%'
               AND [EvidenceCaptureID] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([EvidenceCaptureID]) = 2 * LEN([EvidenceCaptureID])))
