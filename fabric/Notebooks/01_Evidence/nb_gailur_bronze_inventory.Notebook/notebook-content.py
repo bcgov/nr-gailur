@@ -50,7 +50,7 @@ CaseID = ""
 # - **SQL target:** Read the current workspace's SQL database metadata with SemPy. Require one exact `sqldb_gailur_operations` item and validate its transactional host and catalog before requesting the SQL token. Stop on missing access, ambiguity or incomplete results.
 # - **Automatic tracking:** Confirm a fresh `ExecutionRuns` start before checking eligibility or listing. Recheck the committed result. A failed or rejected finish also records one controlled error in `ExecutionLog`. Success confirms technical completion only.
 # - **Recovery:** If authentication times out or an acknowledgement is uncertain, stop and reconcile the attempt. Discard the session; never replay a write or switch identity.
-# - **Each run:** Check the exact text ID, lakehouse and shortcut metadata. OneLake enforces the executing identity's access. No per-folder approval.
+# - **Shortcut check:** After eligibility, use the current identity's NotebookUtils Fabric token to read every page of shortcut metadata for the attached lakehouse. Stop before listing if a page is unavailable or a shortcut intersects the case folder. OneLake still enforces access.
 # - **Stop** if tracking is unavailable, access is denied or a shortcut could redirect the selected tree. Do not request wider permissions or switch identities.
 # - **PDFs:** Keep the reported path, size and available modification time in memory. A `.pdf` name does not prove readable text, scanned pages or a valid document.
 # - **Result:** Display JSON text for manual runs or return it to the pipeline. `Status` is `Unverified`. `Files`, `Subfolders`, `Bytes` and `PdfNames` are integer totals. No file is sent to Document Intelligence.
@@ -87,18 +87,67 @@ def require_bronze(context):
 
 
 # A directory listing alone cannot establish whether a shortcut redirects a path.
-def check_shortcuts(context, root):
+def check_shortcuts(context, root, utils, attempt):
     """Check all shortcut metadata on the attached item, including ancestors of the selected tree."""
+    from concurrent.futures import ThreadPoolExecutor
+    import requests
+
     workspace = UUID(context["currentWorkspaceId"])
     lake = UUID(context["defaultLakehouseId"])
     if not workspace.int or not lake.int:
         raise ValueError("Invalid lakehouse binding.")
-    endpoint = f"/v1/workspaces/{workspace}/items/{lake}/shortcuts"
+    endpoint = f"https://api.fabric.microsoft.com/v1/workspaces/{workspace}/items/{lake}/shortcuts"
     selected = tuple(root.casefold().split("/"))
-    for item in _fabric_metadata(endpoint):
-        path = tuple(p.casefold() for p in _parts(item["path"] + "/" + item["name"]))
-        if path[:len(selected)] == selected or selected[:len(path)] == path:
-            raise PermissionError("Shortcut intersects the selected folder.")
+
+    # The same lakehouse must remain attached through the last page.
+    def check_binding():
+        """Stop if the activity or the attached item changed while waiting."""
+        attempt.require_active()
+        current = utils.runtime.context
+        require_bronze(current)
+        if UUID(current["defaultLakehouseId"]) != lake:
+            raise PermissionError("Lakehouse binding changed.")
+
+    # Request only the Fabric audience. A timed-out worker cannot send a metadata request.
+    worker = ThreadPoolExecutor(max_workers=1)
+    try:
+        request = worker.submit(utils.credentials.getToken, "pbi")
+        if request.exception(timeout=15) is not None:
+            raise PermissionError("Shortcut authentication unavailable.")
+        token = request.result()
+    finally:
+        worker.shutdown(wait=False, cancel_futures=True)
+    if type(token) is not str or not token or not token.isascii() or not token.isprintable() or " " in token:
+        raise PermissionError("Invalid shortcut credential.")
+    headers = {"Authorization": "Bearer " + token, "x-ms-fabric-skill": "spark-cli"}
+    params, seen = {}, set()
+    for _ in range(100):
+        check_binding()
+        with requests.get(endpoint, headers=headers, params=params, timeout=10, allow_redirects=False) as response:
+            if response.status_code in (401, 403):
+                raise PermissionError("Shortcut inventory denied.")
+            if response.status_code != 200:
+                raise RuntimeError("Incomplete shortcut inventory.")
+            page = response.json()
+        if type(page) is not dict or type(page.get("value")) is not list or "errorCode" in page:
+            raise ValueError("Invalid shortcut inventory.")
+        for item in page["value"]:
+            if type(item) is not dict or len(_parts(item["name"])) != 1:
+                raise ValueError("Invalid shortcut metadata.")
+            path = tuple(p.casefold() for p in _parts(item["path"] + "/" + item["name"]))
+            if path[:len(selected)] == selected or selected[:len(path)] == path:
+                raise PermissionError("Shortcut intersects the selected folder.")
+        # Never follow a service-provided URL or send the Fabric token to another host.
+        more = page.get("continuationToken")
+        if more is None and page.get("continuationUri") is None:
+            check_binding()
+            return
+        _text(more)
+        if more in seen:
+            raise ValueError("Incomplete shortcut pagination.")
+        seen.add(more)
+        params = {"continuationToken": more}
+    raise RuntimeError("Shortcut metadata page limit reached.")
 
 
 # A returned URI must identify the attached workspace, lakehouse and exact child.
@@ -161,7 +210,7 @@ def discover_originals(case_id, context, utils, tracker):
             raise PermissionError("Listing unavailable.")
         root = f"Files/Cases/{case_id}/Original_Documents"
         attempt.require_active()
-        check_shortcuts(context, root)
+        check_shortcuts(context, root, utils, attempt)
         files, folders = list_originals(utils, root, attempt)
     except PermissionError:
         outcome = "DENIED"
@@ -189,7 +238,7 @@ def discover_originals(case_id, context, utils, tracker):
 # MARKDOWN ********************
 
 # ## Run or stop safely
-# - **Before running:** Require SemPy, pyodbc and ODBC Driver 18 for SQL Server. SQL must confirm the same caller, database and both procedure permissions. A missing or expiring token stops discovery. There is no alternate login.
+# - **Before running:** Require SemPy, requests, pyodbc and ODBC Driver 18 for SQL Server. SQL must confirm the same caller, database and both procedure permissions. A missing or expiring token stops discovery. There is no alternate login.
 # - **Stop** after a denial, timeout, cancellation or uncertain acknowledgement. Reconcile the original attempt before any manual recovery. Never retry automatically.
 # - **Verification:** `ChecksumsVerified`, `AttachmentsVerified` and `CompletenessVerified` are always false. This summary is not a capture, a processing decision or a write receipt.
 
