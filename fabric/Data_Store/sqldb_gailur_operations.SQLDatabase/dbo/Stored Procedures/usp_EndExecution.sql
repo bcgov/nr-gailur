@@ -28,17 +28,26 @@ BEGIN
             OR DATALENGTH(@ActivityRef) <> 2 * LEN(@ActivityRef)
             OR DATALENGTH(@AuthorizationRef) <> 2 * LEN(@AuthorizationRef)
             OR DATALENGTH(@ReceiptRef) > 512 OR DATALENGTH(@ReceiptRef) <> 2 * LEN(@ReceiptRef)
-            OR (@Status = 'Succeeded' AND @ReceiptRef IS NULL)
             THROW 51011, 'Invalid outcome scope.', 1;
 
         BEGIN TRANSACTION;
-        DECLARE @Previous VARCHAR(48), @EndedAt DATETIME2(6);
-        SELECT @Previous = Status, @EndedAt = EndedAt
+        DECLARE @Previous VARCHAR(48), @EndedAt DATETIME2(6), @Stage VARCHAR(48);
+        SELECT @Previous = Status, @EndedAt = EndedAt, @Stage = Stage
         FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
         WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
-          AND ActivityRef = @ActivityRef AND AuthorizationRef = @AuthorizationRef AND StartedAt = @StartedAt;
+          AND ActivityRef = @ActivityRef AND AuthorizationRef IS NOT DISTINCT FROM @AuthorizationRef
+          AND StartedAt = @StartedAt;
         IF @Previous IS NULL
             THROW 51012, 'Start not confirmed.', 1;
+
+        -- Only a successful discovery can use its own committed row as a technical receipt.
+        -- Recompute the expected value on replay; never replace a different stored receipt.
+        IF @Status = 'Succeeded' AND @ReceiptRef IS NULL
+        BEGIN
+            IF @Stage <> 'discovery'
+                THROW 51018, 'Success requires a receipt.', 1;
+            SET @ReceiptRef = @ExecutionRunID;
+        END;
 
         IF @Previous = 'Running'
         BEGIN

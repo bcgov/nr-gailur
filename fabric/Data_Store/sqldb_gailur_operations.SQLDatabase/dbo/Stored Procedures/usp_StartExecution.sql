@@ -46,6 +46,9 @@ BEGIN
 
         -- Validate before conversion to narrower columns, including single-character sections.
         IF @StartedAt IS NULL OR DATEPART(TZOFFSET, @StartedAt) <> 0
+            OR (@AuthorizationRef IS NULL AND
+                (@Stage COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM N'discovery'
+                 OR @ParentExecutionRunID IS NOT NULL OR @RetryOfExecutionRunID IS NOT NULL))
             OR CONVERT(DATETIME2(6), @StartedAt) > SYSUTCDATETIME()
             OR DATALENGTH(@Stage) > 96 OR DATALENGTH(@Mode) > 96
             OR @Stage COLLATE Latin1_General_100_BIN2 LIKE N'%[^a-z]%'
@@ -80,7 +83,7 @@ BEGIN
         IF @RetryOfExecutionRunID IS NOT NULL AND NOT EXISTS
             (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
              WHERE ExecutionRunID = @RetryOfExecutionRunID AND PrincipalRef = @PrincipalRef
-               AND Status IN ('Failed', 'Rejected') AND AuthorizationRef <> @AuthorizationRef
+               AND Status IN ('Failed', 'Rejected') AND AuthorizationRef IS DISTINCT FROM @AuthorizationRef
                AND StartedAt < @StartedAt AND EndedAt <= @StartedAt AND Stage = @Stage
                AND EvidenceCaptureID IS NOT DISTINCT FROM @EvidenceCaptureID
                AND ReportRunID IS NOT DISTINCT FROM @ReportRunID
