@@ -7,7 +7,8 @@ CREATE PROCEDURE [dbo].[usp_EndExecution]
     @AuthorizationRef NVARCHAR(MAX),
     @StartedAt DATETIMEOFFSET(6),
     @OutcomeCode NVARCHAR(MAX),
-    @ReceiptRef NVARCHAR(MAX)
+    @ReceiptRef NVARCHAR(MAX),
+    @BaselineCaptureID NVARCHAR(MAX) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -31,14 +32,24 @@ BEGIN
             THROW 51011, 'Invalid outcome scope.', 1;
 
         BEGIN TRANSACTION;
-        DECLARE @Previous VARCHAR(48), @EndedAt DATETIME2(6), @Stage VARCHAR(48);
-        SELECT @Previous = Status, @EndedAt = EndedAt, @Stage = Stage
+        DECLARE @Previous VARCHAR(48), @EndedAt DATETIME2(6), @Stage VARCHAR(48), @Capture NVARCHAR(128);
+        SELECT @Previous = Status, @EndedAt = EndedAt, @Stage = Stage, @Capture = EvidenceCaptureID
         FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
         WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
           AND ActivityRef = @ActivityRef AND AuthorizationRef IS NOT DISTINCT FROM @AuthorizationRef
           AND StartedAt = @StartedAt;
         IF @Previous IS NULL
             THROW 51012, 'Start not confirmed.', 1;
+
+        -- Only the successful Bronze writer resolves a previously unknown inventory capture.
+        IF @BaselineCaptureID IS NOT NULL AND
+            (@Stage <> 'inventory' OR @Status <> 'Succeeded' OR @ReceiptRef IS NULL
+             OR DATALENGTH(@BaselineCaptureID) <> 86
+             OR LEFT(@BaselineCaptureID, 7) COLLATE Latin1_General_100_BIN2 <> N'bronze-'
+             OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(@BaselineCaptureID, 8, 36)) IS NULL
+             OR (@Previous = 'Running' AND @Capture IS NOT NULL)
+             OR (@Previous <> 'Running' AND @Capture COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM @BaselineCaptureID))
+            THROW 51019, 'Invalid inventory capture.', 1;
 
         -- Only a successful discovery can use its own committed row as a technical receipt.
         -- Recompute the expected value on replay; never replace a different stored receipt.
@@ -56,7 +67,8 @@ BEGIN
             SET @EndedAt = SYSUTCDATETIME();
             UPDATE dbo.ExecutionRuns
             SET Status = @Status, OutcomeCode = @OutcomeCode, EndedAt = @EndedAt,
-                FailureCode = CASE WHEN @Status <> 'Succeeded' THEN @OutcomeCode END, ReceiptRef = @ReceiptRef
+                FailureCode = CASE WHEN @Status <> 'Succeeded' THEN @OutcomeCode END, ReceiptRef = @ReceiptRef,
+                EvidenceCaptureID = COALESCE(@BaselineCaptureID, EvidenceCaptureID)
             WHERE ExecutionRunID = @ExecutionRunID AND Status = 'Running';
             IF @@ROWCOUNT <> 1
                 THROW 51014, 'Conditional finish failed.', 1;
