@@ -38,6 +38,7 @@ from hashlib import sha256
 from itertools import chain
 from typing import Iterable, Literal, Protocol
 from urllib.parse import unquote, urlsplit
+from uuid import UUID, uuid4
 
 
 CONTRACT_VERSION = "1"
@@ -1234,8 +1235,14 @@ def confirm_validation_outcome(services: RegistrationServices, attempt: Registra
         raise ValueError("Unknown validation outcome.")
     if type(attempt) is not RegistrationAttempt or attempt.tracking_ready is not True:
         raise PermissionError("Tracking unavailable.")
-    _approval_reference(attempt.execution_id)
-    if services.confirm_outcome(attempt.execution_id, code) is not True:
+    _confirm_outcome(services, attempt.execution_id, code)
+
+
+# Keep the conditional write common without accepting a technical listing as registration authority.
+def _confirm_outcome(services, execution_id: str, code: str) -> None:
+    """Require an explicit acknowledgement from the existing attempt's writer."""
+    _approval_reference(execution_id)
+    if services.confirm_outcome(execution_id, code) is not True:
         raise PermissionError("Tracking not confirmed.")
 
 
@@ -1284,9 +1291,9 @@ def trusted_registration_request(services: RegistrationServices, attempt: Regist
 # MARKDOWN ********************
 
 # ## 9. Track a technical attempt
-# - **Start:** Before an operational lookup, call `track_execution` with the approved writer, `RegistrationAttempt` and matching `ExecutionRun`. Omit `outcome` for a new start.
+# - **Start:** Call `track_execution` with the bound writer, its attempt and matching `ExecutionRun`. Omit `outcome` for a new start. Confirm the stored start before any lookup.
 # - **Finish:** Supply the same start and one controlled outcome. The writer confirms the change and returns the stored attempt. Verify the restricted receipt before success.
-# - **Discovery:** The technical receipt confirms that listing finished, not that a capture is complete. Leave the capture and report references empty.
+# - **Automatic discovery:** Only a fresh listing without a parent or retry can omit authorization references. Leave capture, section and report empty. On success SQL uses the execution ID as a technical receipt, not as evidence or permission.
 # - **Timing:** Use the UTC start and end times for duration. Keep capture, report, parent and retry references separate. Never log a case number or raw error.
 # - **Stop:** A denial, cancellation, failure or uncertain acknowledgement stops work. Reconcile manually. Only a new linked attempt with fresh authority may retry.
 # - **Limits:** Loading, readiness and settings checks do not connect, create attempts or grant access.
@@ -1312,7 +1319,7 @@ class ExecutionRun:
     mode: Literal["interactive", "pipeline"]
     principal_ref: str
     activity_ref: str
-    authorization_ref: str
+    authorization_ref: str | None
     started_at: datetime
     capture_id: str | None = None
     report_run_id: str | None = None
@@ -1329,8 +1336,12 @@ class ExecutionRun:
     def __post_init__(self) -> None:
         """Validate the immutable request shape and the permitted start or end state."""
         _execution_reference(self.execution_id)
-        for ref in (self.principal_ref, self.activity_ref, self.authorization_ref):
+        for ref in (self.principal_ref, self.activity_ref):
             _execution_reference(ref, limit=256)
+        if self.authorization_ref is not None:
+            _execution_reference(self.authorization_ref, limit=256)
+        elif self.stage != "discovery" or self.parent_id is not None or self.retry_of is not None:
+            raise ValueError("An authorization reference is required for this attempt.")
         for ref in (self.capture_id, self.report_run_id, self.parent_id, self.retry_of):
             if ref is not None:
                 _execution_reference(ref)
@@ -1378,16 +1389,45 @@ def _execution_outcome(outcome) -> str:
     raise ValueError("Unknown execution outcome.")
 
 
+# Keep technical identity separate from registration, verified writing and retry authority.
+@dataclass(frozen=True, kw_only=True, repr=False)
+class DiscoveryAttempt:
+    """One direct listing, bound to its Fabric activity and the lifetime of its SQL credential."""
+
+    store: "ExecutionDatabase"
+    principal_id: str
+    workspace_id: str
+    activity_id: str
+    mode: str
+    execution_id: str = field(default_factory=lambda: str(uuid4()), init=False)
+    approval_reference: None = field(default=None, init=False)
+
+    # Recheck the bound identity before further listing calls, not only before writing the outcome.
+    def require_active(self) -> None:
+        """Stop if the direct activity, caller, workspace, mode or credential is no longer current."""
+        context = self.store.runtime.context
+        self.store.require_token()
+        if (self.store._principal() != self.principal_id or context["activityId"] != self.activity_id
+                or context["currentWorkspaceId"] != self.workspace_id
+                or self.mode != ("pipeline" if context["isForPipeline"] else "interactive")):
+            raise PermissionError("Discovery identity changed.")
+
+
 # Use the same conditional writer for manual and pipeline attempts. Never retry a lost acknowledgement.
-def track_execution(services, attempt: RegistrationAttempt, start: ExecutionRun, *, outcome=None) -> ExecutionRun:
+def track_execution(services, attempt: RegistrationAttempt | DiscoveryAttempt, start: ExecutionRun,
+                    *, outcome=None) -> ExecutionRun:
     """Confirm one start or an explicit end and read it back under current authority.
 
     The trusted writer verifies identity, activity, stage, scope and recovery permission.
     It must enforce insert-once, one linked retry and conditional end atomically.
     A missing acknowledgement requires manual reconciliation, never another automatic call.
     """
-    if type(attempt) is not RegistrationAttempt or type(start) is not ExecutionRun or start.status != "Running":
+    if type(attempt) not in (RegistrationAttempt, DiscoveryAttempt) or type(start) is not ExecutionRun or start.status != "Running":
         raise ValueError("Expected an authorized attempt and its starting record.")
+    if type(attempt) is DiscoveryAttempt and (
+            start.stage != "discovery" or start.mode != attempt.mode or start.parent_id is not None
+            or start.retry_of is not None or start.authorization_ref is not None):
+        raise PermissionError("Technical identity is for new discovery only.")
     attempt.require_active()
     if ((start.execution_id, start.principal_ref, start.activity_ref, start.authorization_ref) !=
             (attempt.execution_id, attempt.principal_id, attempt.activity_id, attempt.approval_reference)
@@ -1430,7 +1470,10 @@ def track_execution(services, attempt: RegistrationAttempt, start: ExecutionRun,
             if current != start:
                 raise ValueError("Conflicting start.")
             attempt.require_active()
-            confirm_validation_outcome(services, attempt, code)
+            if type(attempt) is DiscoveryAttempt:
+                _confirm_outcome(services, attempt.execution_id, code)
+            else:
+                confirm_validation_outcome(services, attempt, code)
             current = services.read_execution(start.execution_id)
         if (type(current) is not ExecutionRun or current.outcome_code != code
                 or current.ended_at > datetime.now(timezone.utc)
@@ -1459,8 +1502,9 @@ def track_execution(services, attempt: RegistrationAttempt, start: ExecutionRun,
 # MARKDOWN ********************
 
 # ## 10. Connect the approved tracking writer
-# - **Runtime only:** Supply `ExecutionDatabase` with the Fabric runtime, approved transactional server and database names (strings) and current Entra SQL AccessToken. No defaults or operator credentials. Requires pyodbc and ODBC Driver 18 for SQL Server.
-# - **Discovery:** Bind `execution_tracker = discovery_tracker(store, attempt, mode=mode, receipt_ref=receipt_ref)` for one authorized direct `interactive` or `pipeline` activity. The opaque text receipt identifies technical completion only.
+# - **Target:** `operations_sql_target` takes the direct workspace ID and reads SQL database metadata using SemPy. It returns the host and catalog as text only after one exact `sqldb_gailur_operations` match. Missing, ambiguous or incomplete metadata stops the run.
+# - **Runtime only:** `notebook_discovery_tracker(notebookutils, mode=mode)` uses NotebookUtils to request the SQL resource for the current identity. Requires pyodbc and ODBC Driver 18 for SQL Server. No operator credentials, prompt or fallback.
+# - **Discovery:** Confirm the transactional database, SQL identity and start/end permissions before a direct `interactive` or `pipeline` run. Stop if the token expires soon or expiry is unreadable. Verify the committed result separately. Previously authorized listings keep their explicit references and receipts.
 # - **Other stages:** Bind `SqlExecutionTracker` to the same trusted attempt and exact stage, mode and authorized links. Optional parent, retry, capture, report and section references default to None. Supply a verified receipt reference for success.
 # - **Result:** `track_execution` returns a restricted `ExecutionRun` with text references, UTC times and status after independent readback. A failed or rejected finish writes exactly one controlled error with the outcome. Never call a second logger.
 # - **Report only:** For an approved report without an execution, `store.log_report_error` requires text report, capture, authorization and event references plus a controlled code. It verifies one error in `ExecutionLog` and returns nothing. It does not change the report.
@@ -1485,6 +1529,110 @@ def _sql_utc(value: datetime) -> datetime:
     if type(value) is not datetime or value.tzinfo is not None:
         raise ValueError("Unexpected database time.")
     return value.replace(tzinfo=timezone.utc)
+
+
+# Keep every page on the original Fabric route. Never follow a returned URL or redirect.
+def _fabric_metadata(endpoint: str):
+    """Yield metadata from a bounded listing or stop if the response is incomplete."""
+    from sempy.fabric import FabricRestClient
+    from sempy.fabric.exceptions import FabricHTTPException
+
+    client = FabricRestClient()
+    seen = set()
+    params = {}
+    for _ in range(100):
+        try:
+            response = client.get(endpoint, params=params, timeout=10, allow_redirects=False,
+                                  headers={"x-ms-fabric-skill": "spark-cli"})
+        except FabricHTTPException:
+            raise PermissionError("Fabric metadata unavailable.") from None
+        if response.status_code != 200:
+            raise RuntimeError("Incomplete Fabric metadata.")
+        page = response.json()
+        if type(page) is not dict or type(page.get("value")) is not list:
+            raise ValueError("Invalid Fabric metadata.")
+        for item in page["value"]:
+            if type(item) is not dict:
+                raise ValueError("Invalid Fabric item.")
+            yield item
+        token = page.get("continuationToken")
+        if token is None and page.get("continuationUri") is None:
+            return
+        if type(token) is not str or not token.strip() or token in seen:
+            raise ValueError("Incomplete Fabric pagination.")
+        seen.add(token)
+        params = {"continuationToken": token}
+    raise RuntimeError("Fabric metadata page limit reached.")
+
+
+# Select the transactional database from workspace metadata, never from an operator or inferred URL.
+def operations_sql_target(workspace_id: str) -> tuple[str, str]:
+    """Return the validated host and catalog of the unique operations SQL database."""
+    workspace = UUID(workspace_id)
+    if not workspace.int or str(workspace) != workspace_id.lower():
+        raise ValueError("Invalid workspace identity.")
+    name = "sqldb_gailur_operations"
+    target = None
+    for item in _fabric_metadata(f"/v1/workspaces/{workspace}/sqlDatabases"):
+        display = item["displayName"]
+        _text(display)
+        if display.casefold() != name:
+            continue
+        if (display != name or target is not None or item["type"] != "SQLDatabase"
+                or item["workspaceId"] != str(workspace)):
+            raise ValueError("Ambiguous or mismatched operations database.")
+        item_id = UUID(item["id"])
+        properties = item["properties"]
+        database = properties["databaseName"]
+        server = properties["serverFqdn"]
+        _text(server, database)
+        if not item_id.int or str(item_id) != item["id"] or database != f"{name}-{item_id}":
+            raise ValueError("Operations catalog mismatch.")
+        # ODBC supplies the port. Only a single explicit default port may appear in metadata.
+        host = server.removesuffix(",1433")
+        if len(host) > 253 or not re.fullmatch(
+                r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+database\.fabric\.microsoft\.com", host):
+            raise ValueError("Invalid transactional SQL host.")
+        target = host, database
+    if target is None:
+        raise RuntimeError("Operations database unavailable.")
+    return target
+
+
+# The runtime returns a string. Keep its original expiry for rejection only, never as identity evidence.
+@dataclass(frozen=True, repr=False)
+class _SqlToken:
+    """In-memory credential for one operation. Never display or serialize it."""
+
+    token: str
+    expires_on: int
+
+
+# Bound acquisition independently of ODBC. An abandoned worker cannot connect to SQL or list files.
+def _notebook_sql_token(utils) -> _SqlToken:
+    """Request only the SQL resource and read the token's exp as a conservative timing limit."""
+    import base64
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    worker = ThreadPoolExecutor(max_workers=1)
+    try:
+        request = worker.submit(utils.credentials.getToken, "https://database.windows.net/")
+        if request.exception(timeout=15) is not None:
+            raise PermissionError("SQL token unavailable.")
+        token = request.result()
+    finally:
+        worker.shutdown(wait=False, cancel_futures=True)
+    if type(token) is not str or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
+        raise PermissionError("Invalid SQL credential.")
+    payload = token.split(".")[1]
+    try:
+        claims = json.loads(base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True))
+    except (ValueError, RecursionError):
+        raise PermissionError("SQL token expiry unavailable.") from None
+    if type(claims) is not dict or type(claims.get("exp")) is not int:
+        raise PermissionError("SQL token expiry unavailable.")
+    return _SqlToken(token, claims["exp"])
 
 
 # Bind the transactional endpoint and a short-lived SQL audience access token outside business inputs.
@@ -1512,6 +1660,27 @@ class ExecutionDatabase:
         _ids(context["currentWorkspaceId"], context["activityId"])
         return principal
 
+    # Require enough remaining lifetime for a bounded connection and statement.
+    def require_token(self) -> None:
+        """Reject missing, stale or invalid SQL credentials before a call or listing."""
+        if (type(self.access_token.token) is not str or not self.access_token.token
+                or type(self.access_token.expires_on) not in (int, float)
+                or not datetime.now(timezone.utc).timestamp() + 30 < self.access_token.expires_on < float("inf")):
+            raise PermissionError("Current SQL identity required.")
+
+    # The SQL service authenticates the token; do not trust an unverified identity or audience claim.
+    def verify_discovery_access(self) -> None:
+        """Require the expected catalog, Fabric SQL engine, direct SID and both procedure permissions."""
+        principal = self._principal()
+        row = self._call(
+            "SELECT DB_NAME(), CONVERT(int, SERVERPROPERTY('EngineEdition')), "
+            "CASE WHEN DATALENGTH(SUSER_SID()) = 16 AND CONVERT(uniqueidentifier, SUSER_SID()) "
+            "= CONVERT(uniqueidentifier, ?) THEN 1 ELSE 0 END, "
+            "HAS_PERMS_BY_NAME('dbo.usp_StartExecution','OBJECT','EXECUTE'), "
+            "HAS_PERMS_BY_NAME('dbo.usp_EndExecution','OBJECT','EXECUTE')", (principal,))
+        if row != (self.database, 12, 1, 1, 1):
+            raise PermissionError("SQL discovery access not confirmed.")
+
     # Bind data as parameters only. A new connection for each read observes committed state.
     def _call(self, statement: str, parameters: tuple) -> tuple | None:
         """Use one bounded ODBC call. Never replay an interrupted call or return driver diagnostics."""
@@ -1523,9 +1692,7 @@ class ExecutionDatabase:
         except ImportError:
             raise RuntimeError("SQL driver unavailable.") from None
         self._principal()
-        if (type(self.access_token.token) is not str or not self.access_token.token
-                or self.access_token.expires_on <= datetime.now(timezone.utc).timestamp() + 30):
-            raise PermissionError("Current SQL identity required.")
+        self.require_token()
         token = self.access_token.token.encode("utf-16-le")
         connection = ("DRIVER={ODBC Driver 18 for SQL Server};"
                       f"SERVER=tcp:{self.server},1433;DATABASE={self.database};"
@@ -1576,7 +1743,7 @@ class SqlExecutionTracker:
     """Bind one trusted attempt and permitted scope, never an operator-provided grant."""
 
     store: ExecutionDatabase
-    attempt: RegistrationAttempt
+    attempt: RegistrationAttempt | DiscoveryAttempt
     stage: str
     mode: str
     receipt_ref: str | None
@@ -1590,10 +1757,14 @@ class SqlExecutionTracker:
     _pending: str | None = field(default=None, init=False)
 
     # Recheck the executing identity and direct activity, not a saved operator-supplied context.
-    def confirm_attempt(self, context) -> RegistrationAttempt:
-        """Resolve an existing approval without creating an ID, prompting or opening a database."""
+    def confirm_attempt(self, context) -> RegistrationAttempt | DiscoveryAttempt:
+        """Recheck a bound technical listing or an existing approval without prompting."""
         a = self.attempt
-        if type(a) is not RegistrationAttempt:
+        if type(a) is DiscoveryAttempt:
+            if (self.stage != "discovery" or a.store is not self.store or self.receipt_ref is not None
+                    or self.retry_of is not None or self.parent_id is not None):
+                raise PermissionError("Invalid technical listing scope.")
+        elif type(a) is not RegistrationAttempt:
             raise PermissionError("Approved tracking attempt required.")
         a.require_active()
         live = self.store.runtime.context
@@ -1606,7 +1777,8 @@ class SqlExecutionTracker:
         return a
 
     # Compare every immutable field against the binding; only the caller's UTC start varies.
-    def authorize_execution(self, attempt: RegistrationAttempt, start: ExecutionRun, code: str | None) -> bool:
+    def authorize_execution(self, attempt: RegistrationAttempt | DiscoveryAttempt, start: ExecutionRun,
+                            code: str | None) -> bool:
         """Bind the exact attempt before reads and reject another stage, session or start."""
         a = self.confirm_attempt(self.store.runtime.context)
         expected = ExecutionRun(execution_id=a.execution_id, stage=self.stage, mode=self.mode,
@@ -1617,7 +1789,7 @@ class SqlExecutionTracker:
         if (attempt != a or expected != start or self._start not in (None, start)
                 or self._pending is not None or (code is not None and self._start is None)):
             raise PermissionError("Attempt scope changed.")
-        if code == "VALIDATED":
+        if code == "VALIDATED" and not (self.stage == "discovery" and self.receipt_ref is None):
             _execution_reference(self.receipt_ref, limit=256)
         return True
 
@@ -1630,9 +1802,12 @@ class SqlExecutionTracker:
 
     # A technical discovery receipt proves only completion of the authorized operation.
     def verify_receipt(self, current: ExecutionRun) -> bool:
-        """Compare the stored reference with the restricted reference supplied independently."""
+        """Verify the committed discovery pointer or the separately supplied legacy receipt."""
+        expected = self.receipt_ref
+        if expected is None and self.stage == current.stage == "discovery":
+            expected = self.attempt.execution_id
         return (current.execution_id == self.attempt.execution_id and current.status == "Succeeded"
-                and current.receipt_ref is not None and current.receipt_ref == self.receipt_ref)
+                and current.receipt_ref is not None and current.receipt_ref == expected)
 
     # Use explicit read mode, never a blind second start or a broad table SELECT.
     def read_execution(self, execution_id: str) -> ExecutionRun | None:
@@ -1700,11 +1875,51 @@ class SqlExecutionTracker:
         return True
 
 
-# Match the direct Bronze caller's execution_tracker interface without adding a notebook parameter.
-def discovery_tracker(store: ExecutionDatabase, attempt: RegistrationAttempt, *, mode: str,
-                      receipt_ref: str) -> SqlExecutionTracker:
-    """Bind an approved interactive or pipeline discovery, not a verified inventory write."""
-    _execution_reference(receipt_ref, limit=256)
+# Acquire a single credential after resolving the target and validating the original direct activity.
+def notebook_discovery_tracker(utils, *, mode: str) -> SqlExecutionTracker:
+    """Check the driver, metadata, identity and permissions before creating a technical attempt."""
+    import pyodbc
+
+    runtime = utils.runtime
+    keys = ("currentWorkspaceId", "userId", "activityId", "defaultLakehouseId", "defaultLakehouseName",
+            "defaultLakehouseWorkspaceId", "isForPipeline", "isForInteractive", "isReferenceRun")
+    binding = tuple(runtime.context[k] for k in keys)
+    try:
+        if "ODBC Driver 18 for SQL Server" not in pyodbc.drivers():
+            raise RuntimeError("Required SQL driver unavailable.")
+    except pyodbc.Error:
+        raise RuntimeError("SQL driver check failed.") from None
+    server, database = operations_sql_target(binding[0])
+    store = ExecutionDatabase(runtime=runtime, server=server, database=database, access_token=None)
+
+    # Recheck the same context around each boundary that can block or release the driver.
+    def check_binding():
+        """Reject a changed principal, activity, mode, workspace or lakehouse."""
+        context = runtime.context
+        if (tuple(context[k] for k in keys) != binding or store._principal() != context["userId"]
+                or mode != ("pipeline" if context["isForPipeline"] else "interactive")):
+            raise PermissionError("Discovery activity changed.")
+
+    check_binding()
+    store = replace(store, access_token=_notebook_sql_token(utils))
+    check_binding()
+    store.verify_discovery_access()
+    check_binding()
+    return discovery_tracker(store, mode=mode)
+
+
+# Retain explicit approved bindings for other callers without requiring them for new discovery.
+def discovery_tracker(store: ExecutionDatabase, attempt: RegistrationAttempt | None = None, *, mode: str,
+                      receipt_ref: str | None = None) -> SqlExecutionTracker:
+    """Create one fresh technical listing or retain a pre-authorized discovery binding."""
+    if attempt is None:
+        if receipt_ref is not None:
+            raise ValueError("Automatic discovery does not accept a receipt.")
+        context = store.runtime.context
+        attempt = DiscoveryAttempt(store=store, mode=mode, principal_id=store._principal(),
+                                   workspace_id=context["currentWorkspaceId"], activity_id=context["activityId"])
+    elif receipt_ref is not None:
+        _execution_reference(receipt_ref, limit=256)
     tracker = SqlExecutionTracker(store=store, attempt=attempt, stage="discovery", mode=mode, receipt_ref=receipt_ref)
     tracker.confirm_attempt(store.runtime.context)
     return tracker
@@ -1720,7 +1935,8 @@ def shared_readiness() -> str:
                 "occurrence_chains", "scoped_receipt", "require_scoped_inventory", "allowed_cases",
                 "search_refinement_limit", "folder_status",
                 "trusted_registration_request", "confirm_validation_outcome", "ExecutionRun", "track_execution",
-                "ExecutionDatabase", "SqlExecutionTracker", "discovery_tracker")
+                "ExecutionDatabase", "SqlExecutionTracker", "DiscoveryAttempt", "discovery_tracker",
+                "operations_sql_target", "_fabric_metadata", "notebook_discovery_tracker")
     if (globals().get("CONTRACT_VERSION") != "1" or not globals().get("RUNTIME_LIBRARY")
             or not all(callable(globals().get(name)) for name in required)):
         raise RuntimeError("Shared validation definitions are incomplete.")
