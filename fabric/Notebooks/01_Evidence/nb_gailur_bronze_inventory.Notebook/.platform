@@ -1,0 +1,12 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Notebook",
+    "displayName": "nb_gailur_bronze_inventory",
+    "description": "Count original files and folders for one eligible case using metadata only. Record technical status in SQL without writing Bronze tables."
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "4b8dc9e0-600f-4bab-a7b6-40c1d601b3a2"
+  }
+}
