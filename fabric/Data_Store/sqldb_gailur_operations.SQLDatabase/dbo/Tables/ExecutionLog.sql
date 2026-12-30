@@ -23,8 +23,8 @@ CREATE TABLE [dbo].[ExecutionLog]
     ),
     CONSTRAINT [CK_ExecutionLog_ID] CHECK
     (
-        [LogID] LIKE N'[A-Za-z0-9]%' AND [LogID] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [LogID] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([LogID]) = 2 * LEN([LogID])
+        [LogID] LIKE N'[A-Za-z0-9]%' AND [LogID] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [LogID] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([LogID]) = 2 * LEN([LogID])
     ),
     -- Exact code/message pairs only. Do not interpolate inputs, paths or exception details.
     CONSTRAINT [CK_ExecutionLog_Message] CHECK

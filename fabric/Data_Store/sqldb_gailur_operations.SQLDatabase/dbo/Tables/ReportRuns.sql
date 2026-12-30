@@ -30,26 +30,26 @@ CREATE TABLE [dbo].[ReportRuns]
     CONSTRAINT [CK_ReportRuns_References] CHECK
     (
         [ReportRunID] <> [RequestID]
-        AND [ReportRunID] LIKE N'[A-Za-z0-9]%' AND [ReportRunID] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [ReportRunID] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([ReportRunID]) = 2 * LEN([ReportRunID])
-        AND [RequestID] LIKE N'[A-Za-z0-9]%' AND [RequestID] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [RequestID] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([RequestID]) = 2 * LEN([RequestID])
-        AND [CaseRef] LIKE N'[A-Za-z0-9]%' AND [CaseRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [CaseRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([CaseRef]) = 2 * LEN([CaseRef])
-        AND [EvidenceCaptureID] LIKE N'[A-Za-z0-9]%' AND [EvidenceCaptureID] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [EvidenceCaptureID] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([EvidenceCaptureID]) = 2 * LEN([EvidenceCaptureID])
-        AND [RequestedByRef] LIKE N'[A-Za-z0-9]%' AND [RequestedByRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [RequestedByRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([RequestedByRef]) = 2 * LEN([RequestedByRef])
-        AND [AuthorizationRef] LIKE N'[A-Za-z0-9]%' AND [AuthorizationRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [AuthorizationRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([AuthorizationRef]) = 2 * LEN([AuthorizationRef])
-        AND [SelectionReceiptRef] LIKE N'[A-Za-z0-9]%' AND [SelectionReceiptRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [SelectionReceiptRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([SelectionReceiptRef]) = 2 * LEN([SelectionReceiptRef])
+        AND [ReportRunID] LIKE N'[A-Za-z0-9]%' AND [ReportRunID] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [ReportRunID] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([ReportRunID]) = 2 * LEN([ReportRunID])
+        AND [RequestID] LIKE N'[A-Za-z0-9]%' AND [RequestID] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [RequestID] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([RequestID]) = 2 * LEN([RequestID])
+        AND [CaseRef] LIKE N'[A-Za-z0-9]%' AND [CaseRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [CaseRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([CaseRef]) = 2 * LEN([CaseRef])
+        AND [EvidenceCaptureID] LIKE N'[A-Za-z0-9]%' AND [EvidenceCaptureID] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [EvidenceCaptureID] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([EvidenceCaptureID]) = 2 * LEN([EvidenceCaptureID])
+        AND [RequestedByRef] LIKE N'[A-Za-z0-9]%' AND [RequestedByRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [RequestedByRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([RequestedByRef]) = 2 * LEN([RequestedByRef])
+        AND [AuthorizationRef] LIKE N'[A-Za-z0-9]%' AND [AuthorizationRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [AuthorizationRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([AuthorizationRef]) = 2 * LEN([AuthorizationRef])
+        AND [SelectionReceiptRef] LIKE N'[A-Za-z0-9]%' AND [SelectionReceiptRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [SelectionReceiptRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([SelectionReceiptRef]) = 2 * LEN([SelectionReceiptRef])
         AND ([OutputRef] IS NULL OR
-             ([OutputRef] LIKE N'[A-Za-z0-9]%' AND [OutputRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-              AND [OutputRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([OutputRef]) = 2 * LEN([OutputRef])))
+             ([OutputRef] LIKE N'[A-Za-z0-9]%' AND [OutputRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+              AND [OutputRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([OutputRef]) = 2 * LEN([OutputRef])))
         AND ([TransferReceiptRef] IS NULL OR
-             ([TransferReceiptRef] LIKE N'[A-Za-z0-9]%' AND [TransferReceiptRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-              AND [TransferReceiptRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([TransferReceiptRef]) = 2 * LEN([TransferReceiptRef])))
+             ([TransferReceiptRef] LIKE N'[A-Za-z0-9]%' AND [TransferReceiptRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+              AND [TransferReceiptRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([TransferReceiptRef]) = 2 * LEN([TransferReceiptRef])))
     ),
     CONSTRAINT [CK_ReportRuns_Versions] CHECK
     (
