@@ -17,9 +17,9 @@
 # **Setup and use:** Python 3.11+ standard library, no wheel. Interactive and pipeline callers load `%run nb_gailur_shared` once before creating records. This is a reference, not a pipeline entry point. No operator parameters or live provider are bundled.
 # **Inputs:** The trusted host supplies a `Capture` (text IDs and offset-aware times), scoped `Occurrence` records and current `AccessScope` grants. Registration needs `RegistrationAttempt` and `RegistrationServices`. Preparation and report checks require current `ProcessingApproval`, not a preselected policy list. Rule selection takes compatible pairs, Silver history and a selection instant; `retry=None` means a new selection.
 # **Policy checks:** `PolicyVersion` identifies a reusable edition. `PolicyAssessment` records a candidate's disposition and rationale. `require_policies` checks a requirement-specific `PolicyReview` against independently verified facts and all authorized editions. Stop on missing, uncertain or superseded support. For a retry supply the original review. This notebook does not search, index, choose authority or verify final claims.
-# **Settings:** The caller reads only the needed `vl_gailur_runtime_settings` property. `AllowedCaseIDs` is semicolon-separated text; `MaxSearchRefinements` is an integer from 0 to 2, subject to a lower approved cap. Citation and transfer helpers require approved folder URL strings. `SharePointOutputFolderUrl` is optional until transfer. No operational defaults.
+# **Settings:** Operational checks read only the required `vl_gailur_runtime_settings` properties. `AllowedCaseIDs` is semicolon-separated text; `MaxSearchRefinements` is an integer from 0 to 2, subject to a lower approved cap. Citation and transfer helpers require approved folder URL strings. `SharePointOutputFolderUrl` is optional until transfer. No operational defaults.
 # **Outputs and effects:** Loading defines Python types and functions only. Calls return in-memory values such as a `frozenset[str]` of eligible IDs, a registration request or a tuple of `RuleReference` records. Registration helpers call host services for metadata and outcome acknowledgement. No direct file or SQL writes, notebook exit or permission grants.
-# **No-data review:** In a fresh, unbound session select caller sections 1–6 once, including the dedicated reference cell, then select section 7 and stop. Do not run this notebook separately or use Run all. The reference stays silent. No settings, host services, SQL or case input are needed. Offline checks do not prove Fabric reference resolution or prompt privacy.
+# **No-case review:** In a fresh, unbound interactive session select caller sections 1–6 once, including the silent reference, then choose 7 for readiness without settings or skip 7 and choose 7A for a bounded check of all four settings. Stop there. Neither prompts or starts a case. Folder status checks syntax only, never approval. Offline checks do not prove Fabric connectivity.
 # **Stop and retry:** Invalid eligibility yields an empty set or `False`. Stop on missing definitions, invalid records, mismatched authority or unconfirmed tracking. Use a fresh session and authorized attempt for unchanged evidence. Reuse the exact prior selection for a rule retry. Changed evidence needs a new capture. Reloading replaces class identities.
 # **Maintenance:** Edit `Deployment/intake_contracts.py` for code or `Deployment/build_shared_notebook.py` for headings. Regenerate with `python -B -m Deployment.build_shared_notebook`. Do not edit generated cells.
 
@@ -179,10 +179,12 @@ def search_refinement_limit(settings: RuntimeSettings, *, approved_ceiling: int 
     return limit
 
 
-# Exact external approval is required in addition to URL syntax; never follow links or redirect.
-def _approved_folder(value: object, approved: str) -> str:
-    """Return a direct HTTPS folder URL only if it exactly matches the approved destination."""
-    if (type(value) is not str or type(approved) is not str or value != approved
+# Syntax alone is safe to inspect without resolving a link or claiming destination approval.
+def folder_status(value: object) -> str:
+    """Report a blank or well-formed folder setting without disclosing its value."""
+    if type(value) is str and value == "":
+        return "NOT CONFIGURED"
+    if (type(value) is not str
             or not value.isascii() or not value.isprintable() or not value.startswith("https://")
             or re.search(r"[\s\\?#]|%(?![0-9a-fA-F]{2})", value)):
         raise ValueError("Missing, invalid or unapproved SharePoint folder.")
@@ -198,6 +200,15 @@ def _approved_folder(value: object, approved: str) -> str:
                    for segment in path.removesuffix("/").split("/")[1:])
             or path in ("", "/") or "/_layouts/" in path.lower() or path.rstrip("/").lower().endswith(".aspx")):
         raise ValueError("Expected a direct, safe SharePoint folder URL.")
+    return "CONFIGURED"
+
+
+# Exact external approval is required in addition to URL syntax; never follow links or redirect.
+def _approved_folder(value: object, approved: str) -> str:
+    """Return a direct HTTPS folder URL only if it exactly matches the approved destination."""
+    if (type(value) is not str or type(approved) is not str or value != approved
+            or folder_status(value) != "CONFIGURED"):
+        raise ValueError("Missing, invalid or unapproved SharePoint folder.")
     return value
 
 
@@ -1258,6 +1269,7 @@ def shared_readiness() -> str:
                 "RegistrationAttempt", "RegistrationReceipt", "RegistrationInventory", "RegistrationServices",
                 "ManifestMetadata", "FileFacts", "manifest_index", "eligible_manifest", "file_issue", "original_filename",
                 "occurrence_chains", "scoped_receipt", "require_scoped_inventory", "allowed_cases",
+                "search_refinement_limit", "folder_status",
                 "trusted_registration_request", "confirm_validation_outcome")
     if (globals().get("CONTRACT_VERSION") != "1" or not globals().get("RUNTIME_LIBRARY")
             or not all(callable(globals().get(name)) for name in required)):
