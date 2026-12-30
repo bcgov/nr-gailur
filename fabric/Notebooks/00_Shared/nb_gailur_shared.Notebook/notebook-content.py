@@ -14,7 +14,7 @@
 # # nb_gailur_shared
 # Use the same checks for case records, permissions and settings across notebooks.
 # - **Load once:** Use `%run nb_gailur_shared` before creating records. Do not run this notebook as a separate job.
-# - **Inputs:** Python 3.11 or later. No operator input or extra packages. The caller supplies trusted records and services.
+# - **Inputs:** Python 3.11 or later. No operator input or extra packages to load. Only operational tracking needs a SQL driver and trusted connection.
 # - **Result:** Loading defines types and functions silently. It does not open a case, grant access or write data.
 # - **If loading fails:** Stop and start a fresh session. Check readiness in `nb_gailur_validate_case`.
 
@@ -28,11 +28,11 @@
 # CELL ********************
 
 # nb_gailur_shared | Load once per caller session, before creating any contract objects.
-# Loading is silent. Only explicit registration calls use the caller's trusted services.
-"""Shared intake, settings and registration checks. No direct storage access or permission grants."""
+# Loading is silent. Only explicit operational tracking calls connect to the restricted database.
+"""Shared intake, settings, registration and tracking checks. No case reads or permission grants on load."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from hashlib import sha256
 from itertools import chain
@@ -1273,6 +1273,443 @@ def trusted_registration_request(services: RegistrationServices, attempt: Regist
                         manual_approval_reference=attempt.approval_reference, manual_audit_ready=True)
 
 
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+
+# MARKDOWN ********************
+
+# ## 9. Track a technical attempt
+# - **Start:** Before an operational lookup, call `track_execution` with the approved writer, `RegistrationAttempt` and matching `ExecutionRun`. Omit `outcome` for a new start.
+# - **Finish:** Supply the same start and one controlled outcome. The writer confirms the change and returns the stored attempt. Verify the restricted receipt before success.
+# - **Discovery:** The technical receipt confirms that listing finished, not that a capture is complete. Leave the capture and report references empty.
+# - **Timing:** Use the UTC start and end times for duration. Keep capture, report, parent and retry references separate. Never log a case number or raw error.
+# - **Stop:** A denial, cancellation, failure or uncertain acknowledgement stops work. Reconcile manually. Only a new linked attempt with fresh authority may retry.
+# - **Limits:** Loading, readiness and settings checks do not connect, create attempts or grant access.
+
+# CELL ********************
+
+# Restrict tracking to opaque references supplied by the trusted caller, never user input.
+def _execution_reference(value: str, *, limit: int = 128) -> None:
+    """Reject free text, paths, placeholders, numeric case values and raw digests."""
+    _approval_reference(value)
+    if (len(value) > limit or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value)
+            or value.isdigit() or re.fullmatch(r"[a-fA-F0-9]{64}", value)):
+        raise ValueError("Invalid tracking reference.")
+
+
+# This is a restricted readback value, not a database definition or an authorization source.
+@dataclass(frozen=True, kw_only=True, repr=False)
+class ExecutionRun:
+    """One technical attempt. The trusted caller supplies UTC start; the writer confirms the end."""
+
+    execution_id: str
+    stage: Literal["register", "discovery", "inventory", "prepare", "report", "section"]
+    mode: Literal["interactive", "pipeline"]
+    principal_ref: str
+    activity_ref: str
+    authorization_ref: str
+    started_at: datetime
+    capture_id: str | None = None
+    report_run_id: str | None = None
+    section_id: str | None = None
+    parent_id: str | None = None
+    retry_of: str | None = None
+    status: str = "Running"
+    ended_at: datetime | None = None
+    outcome_code: str | None = None
+    failure_code: str | None = None
+    receipt_ref: str | None = None
+
+    # A technical attempt is distinct from its activity, parent and any previous attempt.
+    def __post_init__(self) -> None:
+        """Validate the immutable request shape and the permitted start or end state."""
+        _execution_reference(self.execution_id)
+        for ref in (self.principal_ref, self.activity_ref, self.authorization_ref):
+            _execution_reference(ref, limit=256)
+        for ref in (self.capture_id, self.report_run_id, self.parent_id, self.retry_of):
+            if ref is not None:
+                _execution_reference(ref)
+        if (self.execution_id in (self.activity_ref, self.parent_id, self.retry_of)
+                or (self.retry_of is not None and self.parent_id == self.retry_of)
+                or self.mode not in ("interactive", "pipeline")
+                or self.stage not in ("register", "discovery", "inventory", "prepare", "report", "section")
+                or (self.stage == "discovery" and self.capture_id is not None)
+                or (self.stage in ("report", "section")) != (self.report_run_id is not None)
+                or (self.report_run_id is not None and self.capture_id is None)
+                or (self.section_id not in ("F", "I") if self.stage == "section" else self.section_id is not None)):
+            raise ValueError("Inconsistent attempt scope.")
+        for stamp in (self.started_at, self.ended_at):
+            if stamp is not None:
+                _timestamp(stamp)
+                if stamp.utcoffset().total_seconds() != 0:
+                    raise ValueError("Tracking times must be UTC.")
+        if self.started_at is None:
+            raise ValueError("Missing start time.")
+        if self.status == "Running":
+            if any(v is not None for v in (self.ended_at, self.outcome_code, self.failure_code, self.receipt_ref)):
+                raise ValueError("Unexpected terminal details.")
+            return
+        if self.receipt_ref is not None:
+            _execution_reference(self.receipt_ref, limit=256)
+        if (self.ended_at is None or self.ended_at < self.started_at or self.outcome_code not in VALIDATION_OUTCOMES
+                or self.status != {"VALIDATED": "Succeeded", "DENIED": "Rejected"}.get(self.outcome_code, "Failed")
+                or self.failure_code != (None if self.status == "Succeeded" else self.outcome_code)
+                or (self.status == "Succeeded" and (self.receipt_ref is None
+                                                   or (self.stage != "discovery" and self.capture_id is None)))):
+            raise ValueError("Invalid attempt outcome.")
+
+
+# Preserve controlled failure reasons without passing raw exceptions to the tracking provider.
+def _execution_outcome(outcome) -> str:
+    """Classify a known failure or accept an existing controlled outcome code."""
+    if type(outcome) is str and outcome in VALIDATION_OUTCOMES:
+        return outcome
+    if isinstance(outcome, (KeyboardInterrupt, EOFError)):
+        return "CANCELLED"
+    if isinstance(outcome, PermissionError):
+        return "DENIED"
+    if isinstance(outcome, (RuntimeError, OSError)):
+        return "TECHNICAL_FAILURE"
+    raise ValueError("Unknown execution outcome.")
+
+
+# Use the same conditional writer for manual and pipeline attempts. Never retry a lost acknowledgement.
+def track_execution(services, attempt: RegistrationAttempt, start: ExecutionRun, *, outcome=None) -> ExecutionRun:
+    """Confirm one start or an explicit end and read it back under current authority.
+
+    The trusted writer verifies identity, activity, stage, scope and recovery permission.
+    It must enforce insert-once, one linked retry and conditional end atomically.
+    A missing acknowledgement requires manual reconciliation, never another automatic call.
+    """
+    if type(attempt) is not RegistrationAttempt or type(start) is not ExecutionRun or start.status != "Running":
+        raise ValueError("Expected an authorized attempt and its starting record.")
+    attempt.require_active()
+    if ((start.execution_id, start.principal_ref, start.activity_ref, start.authorization_ref) !=
+            (attempt.execution_id, attempt.principal_id, attempt.activity_id, attempt.approval_reference)
+            or start.started_at > datetime.now(timezone.utc)):
+        raise PermissionError("Attempt identity mismatch.")
+    code = None if outcome is None else _execution_outcome(outcome)
+    try:
+        if services.authorize_execution(attempt, start, code) is not True:
+            raise PermissionError("Tracking unavailable.")
+        if start.report_run_id is not None and services.verify_report(start) is not True:
+            raise PermissionError("Report request not confirmed.")
+        current = services.read_execution(start.execution_id)
+        if code is None:
+            if current is not None:
+                raise ValueError("Existing attempt requires reconciliation.")
+            for link in (start.parent_id, start.retry_of):
+                if link is None:
+                    continue
+                prior = services.read_execution(link)
+                if (type(prior) is not ExecutionRun or prior.execution_id != link
+                        or prior.started_at >= start.started_at
+                        or (prior.capture_id is not None and prior.capture_id != start.capture_id)
+                        or prior.report_run_id != start.report_run_id
+                        or (prior.section_id is not None and prior.section_id != start.section_id)):
+                    raise ValueError("Invalid attempt link.")
+                if link == start.retry_of and (
+                        prior.status not in ("Rejected", "Failed") or prior.ended_at > start.started_at
+                        or prior.stage != start.stage or prior.capture_id != start.capture_id
+                        or prior.section_id != start.section_id or prior.authorization_ref == start.authorization_ref):
+                    raise ValueError("Invalid recovery attempt.")
+            attempt.require_active()
+            if services.confirm_start(start) is not True or services.read_execution(start.execution_id) != start:
+                raise RuntimeError("Start not confirmed.")
+            attempt.require_active()
+            return start
+
+        if type(current) is not ExecutionRun:
+            raise RuntimeError("Missing confirmed start.")
+        if current.status == "Running":
+            if current != start:
+                raise ValueError("Conflicting start.")
+            attempt.require_active()
+            confirm_validation_outcome(services, attempt, code)
+            current = services.read_execution(start.execution_id)
+        if (type(current) is not ExecutionRun or current.outcome_code != code
+                or current.ended_at > datetime.now(timezone.utc)
+                or (start.capture_id is not None and current.capture_id != start.capture_id)
+                or (start.capture_id is None and current.capture_id is not None and current.receipt_ref is None)
+                or replace(current, status="Running", ended_at=None, outcome_code=None, failure_code=None,
+                           receipt_ref=None, capture_id=start.capture_id) != start):
+            raise RuntimeError("Conflicting or unconfirmed outcome.")
+        if current.receipt_ref is not None and services.verify_receipt(current) is not True:
+            raise RuntimeError("Receipt not verified.")
+        attempt.require_active()
+        return current
+    except (AttributeError, LookupError, ValueError, TypeError, RuntimeError, OSError, EOFError, KeyboardInterrupt):
+        failure = RuntimeError("Tracking not confirmed. Stop and reconcile the original attempt manually.")
+    raise failure from None
+
+
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+
+# MARKDOWN ********************
+
+# ## 10. Connect the approved tracking writer
+# - **Runtime only:** Supply `ExecutionDatabase` with the Fabric runtime, approved transactional server and database names (strings) and current Entra SQL AccessToken. No defaults or operator credentials. Requires pyodbc and ODBC Driver 18 for SQL Server.
+# - **Discovery:** Bind `execution_tracker = discovery_tracker(store, attempt, mode=mode, receipt_ref=receipt_ref)` for one authorized direct `interactive` or `pipeline` activity. The opaque text receipt identifies technical completion only.
+# - **Other stages:** Bind `SqlExecutionTracker` to the same trusted attempt and exact stage, mode and authorized links. Optional parent, retry, capture, report and section references default to None. Supply a verified receipt reference for success.
+# - **Result:** `track_execution` returns a restricted `ExecutionRun` with text references, UTC times and status after independent readback. A failed or rejected finish writes exactly one controlled error with the outcome. Never call a second logger.
+# - **Report only:** For an approved report without an execution, `store.log_report_error` requires text report, capture, authorization and event references plus a controlled code. It verifies one error in `ExecutionLog` and returns nothing. It does not change the report.
+# - **Stop:** Missing authority, a different identity, timeout or conflicting result blocks work. Do not repeat a write after an uncertain acknowledgement.
+
+# CELL ********************
+
+# Compare the independent readback with the approved text, not with an exception or echoed input.
+_ERROR_MESSAGES = {
+    "DENIED": "Access denied. Check the assigned permissions before retrying.",
+    "TECHNICAL_FAILURE": "The operation failed. Check service availability and reconcile the run.",
+    "INVALID_PREFILL": "The prefilled template failed validation. Check the approved template version.",
+    "CANCELLED": "The operation was cancelled. Check the last confirmed state before retrying.",
+    "GENERATION_FAILED": "Report generation failed. Review the required inputs before retrying.",
+    "TRANSFER_FAILED": "Transfer failed. Check the destination and confirm whether delivery occurred.",
+}
+
+
+# ODBC returns datetime2 as a naive datetime; the procedures store UTC exclusively.
+def _sql_utc(value: datetime) -> datetime:
+    """Restore the UTC offset without changing the stored microseconds."""
+    if type(value) is not datetime or value.tzinfo is not None:
+        raise ValueError("Unexpected database time.")
+    return value.replace(tzinfo=timezone.utc)
+
+
+# Bind the transactional endpoint and a short-lived SQL audience access token outside business inputs.
+@dataclass(frozen=True, kw_only=True, repr=False)
+class ExecutionDatabase:
+    """One approved Fabric SQL database, runtime and Entra AccessToken. No credential fallback."""
+
+    runtime: object
+    server: str
+    database: str
+    access_token: object
+
+    # Reject connection-string options, analytics endpoints and stale identity bindings before connecting.
+    def _principal(self) -> str:
+        """Return the direct Fabric caller. SQL must independently match its authenticated SID."""
+        context = self.runtime.context
+        principal = context["userId"]
+        if (not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.database\.fabric\.microsoft\.com", self.server)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", self.database)
+                or not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", principal)
+                or context["isReferenceRun"] is not False or context.get("parentRunId") or context.get("rootRunId")
+                or type(context["isForPipeline"]) is not bool or type(context["isForInteractive"]) is not bool
+                or context["isForPipeline"] == context["isForInteractive"]):
+            raise PermissionError("Tracking scope unavailable.")
+        _ids(context["currentWorkspaceId"], context["activityId"])
+        return principal
+
+    # Bind data as parameters only. A new connection for each read observes committed state.
+    def _call(self, statement: str, parameters: tuple) -> tuple | None:
+        """Use one bounded ODBC call. Never replay an interrupted call or return driver diagnostics."""
+        import struct
+        from contextlib import closing
+
+        try:
+            import pyodbc
+        except ImportError:
+            raise RuntimeError("SQL driver unavailable.") from None
+        self._principal()
+        if (type(self.access_token.token) is not str or not self.access_token.token
+                or self.access_token.expires_on <= datetime.now(timezone.utc).timestamp() + 30):
+            raise PermissionError("Current SQL identity required.")
+        token = self.access_token.token.encode("utf-16-le")
+        connection = ("DRIVER={ODBC Driver 18 for SQL Server};"
+                      f"SERVER=tcp:{self.server},1433;DATABASE={self.database};"
+                      "Encrypt=yes;TrustServerCertificate=no;ConnectRetryCount=0;")
+        try:
+            # The procedures own their transactions. Do not nest them in an ODBC transaction.
+            with closing(pyodbc.connect(connection, autocommit=True, timeout=10,
+                                         attrs_before={1256: struct.pack("<I", len(token)) + token})) as db:
+                db.timeout = 15
+                with closing(db.cursor()) as cursor:
+                    cursor.execute(statement, parameters)
+                    row = cursor.fetchone()
+                    if (row is not None and cursor.fetchone() is not None) or cursor.nextset():
+                        raise RuntimeError("Ambiguous tracking result.")
+                    return None if row is None else tuple(row)
+        except pyodbc.Error:
+            failure = RuntimeError("SQL acknowledgement unavailable. Reconcile manually.")
+        raise failure from None
+
+    # This path is only for an authorized existing report with no execution; never call it after an end.
+    def log_report_error(self, *, report_id: str, capture_id: str, authorization_ref: str,
+                         log_id: str, code: str) -> None:
+        """Confirm a fixed report-only error by event ID without creating or updating a report."""
+        for ref in (report_id, capture_id, log_id):
+            _execution_reference(ref)
+        _execution_reference(authorization_ref, limit=256)
+        if type(code) is not str or code not in _ERROR_MESSAGES:
+            raise ValueError("Unknown error code.")
+        statement = ("EXEC dbo.usp_LogError @LogID=?, @PrincipalRef=?, @ErrorCode=?, @ReportRunID=?, "
+                     "@EvidenceCaptureID=?, @AuthorizationRef=?, @ReadOnly=?")
+        try:
+            principal = self._principal()
+            args = (log_id, principal, code, report_id, capture_id, authorization_ref)
+            ack = self._call(statement, args + (False,))
+            if (ack is None or len(ack) != 6 or _sql_utc(ack[1]) > datetime.now(timezone.utc)
+                    or ack != (log_id, ack[1], None, report_id, code, _ERROR_MESSAGES[code])
+                    or self._principal() != principal or self._call(statement, args + (True,)) != ack):
+                raise RuntimeError("Unconfirmed report error.")
+            return
+        except (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError, EOFError, KeyboardInterrupt):
+            failure = RuntimeError("Report error not confirmed. Reconcile the original event manually.")
+        raise failure from None
+
+
+# Use one writer per authorized attempt. Business notebooks never handle SQL, tokens or error messages.
+@dataclass(kw_only=True, repr=False)
+class SqlExecutionTracker:
+    """Bind one trusted attempt and permitted scope, never an operator-provided grant."""
+
+    store: ExecutionDatabase
+    attempt: RegistrationAttempt
+    stage: str
+    mode: str
+    receipt_ref: str | None
+    capture_id: str | None = None
+    report_run_id: str | None = None
+    section_id: str | None = None
+    parent_id: str | None = None
+    retry_of: str | None = None
+    _start: ExecutionRun | None = field(default=None, init=False)
+    _end_ack: datetime | None = field(default=None, init=False)
+    _pending: str | None = field(default=None, init=False)
+
+    # Recheck the executing identity and direct activity, not a saved operator-supplied context.
+    def confirm_attempt(self, context) -> RegistrationAttempt:
+        """Resolve an existing approval without creating an ID, prompting or opening a database."""
+        a = self.attempt
+        if type(a) is not RegistrationAttempt:
+            raise PermissionError("Approved tracking attempt required.")
+        a.require_active()
+        live = self.store.runtime.context
+        if (self.store._principal() != a.principal_id or live["activityId"] != a.activity_id
+                or live["currentWorkspaceId"] != a.workspace_id
+                or self.mode != ("pipeline" if live["isForPipeline"] else "interactive")
+                or any(context[k] != live[k] for k in ("userId", "activityId", "currentWorkspaceId",
+                                                       "isForPipeline", "isForInteractive", "isReferenceRun"))):
+            raise PermissionError("Tracking identity changed.")
+        return a
+
+    # Compare every immutable field against the binding; only the caller's UTC start varies.
+    def authorize_execution(self, attempt: RegistrationAttempt, start: ExecutionRun, code: str | None) -> bool:
+        """Bind the exact attempt before reads and reject another stage, session or start."""
+        a = self.confirm_attempt(self.store.runtime.context)
+        expected = ExecutionRun(execution_id=a.execution_id, stage=self.stage, mode=self.mode,
+                                principal_ref=a.principal_id, activity_ref=a.activity_id,
+                                authorization_ref=a.approval_reference, started_at=start.started_at,
+                                capture_id=self.capture_id, report_run_id=self.report_run_id, section_id=self.section_id,
+                                parent_id=self.parent_id, retry_of=self.retry_of)
+        if (attempt != a or expected != start or self._start not in (None, start)
+                or self._pending is not None or (code is not None and self._start is None)):
+            raise PermissionError("Attempt scope changed.")
+        if code == "VALIDATED":
+            _execution_reference(self.receipt_ref, limit=256)
+        return True
+
+    # Match the trusted report binding; SQL independently checks the request and capture before insert.
+    def verify_report(self, start: ExecutionRun) -> bool:
+        """Require the approved pair. A report link cannot be inferred from a capture."""
+        return (self.report_run_id is not None and self.capture_id is not None
+                and (start.report_run_id, start.capture_id, start.section_id)
+                == (self.report_run_id, self.capture_id, self.section_id))
+
+    # A technical discovery receipt proves only completion of the authorized operation.
+    def verify_receipt(self, current: ExecutionRun) -> bool:
+        """Compare the stored reference with the restricted reference supplied independently."""
+        return (current.execution_id == self.attempt.execution_id and current.status == "Succeeded"
+                and current.receipt_ref is not None and current.receipt_ref == self.receipt_ref)
+
+    # Use explicit read mode, never a blind second start or a broad table SELECT.
+    def read_execution(self, execution_id: str) -> ExecutionRun | None:
+        """Read one authorized row and its complete expected error state, including timestamp and link."""
+        a = self.confirm_attempt(self.store.runtime.context)
+        if not execution_id or execution_id not in (a.execution_id, self.parent_id, self.retry_of):
+            raise PermissionError("Unbound tracking read.")
+        row = self.store._call("EXEC dbo.usp_StartExecution @ExecutionRunID=?, @PrincipalRef=?, @ReadOnly=1",
+                               (execution_id, a.principal_id))
+        if row is None:
+            return None
+        if len(row) != 23 or row[0] != execution_id or row[3] != a.principal_id:
+            raise RuntimeError("Unconfirmed execution scope.")
+        run = ExecutionRun(execution_id=row[0], stage=row[1], mode=row[2], principal_ref=row[3],
+                           activity_ref=row[4], authorization_ref=row[5], started_at=_sql_utc(row[6]),
+                           capture_id=row[7], report_run_id=row[8], section_id=row[9], parent_id=row[10],
+                           retry_of=row[11], status=row[12], ended_at=None if row[13] is None else _sql_utc(row[13]),
+                           outcome_code=row[14], failure_code=row[15], receipt_ref=row[16])
+        expected = (None,) * 6 if run.failure_code is None else (
+            execution_id, row[13], execution_id, None, run.failure_code, _ERROR_MESSAGES[run.failure_code])
+        if row[17:] != expected or (execution_id == a.execution_id and self._end_ack is not None
+                                    and run.ended_at != self._end_ack):
+            raise RuntimeError("Tracking readback mismatch.")
+        if self._pending == "start" and run == self._start:
+            self._pending = None
+        if (self._pending == "finish" and execution_id == a.execution_id
+                and self._end_ack is not None and run.ended_at == self._end_ack):
+            self._pending = None
+        return run
+
+    # Preserve microseconds and the UTC offset; a missing acknowledgement is never a retry signal.
+    def confirm_start(self, start: ExecutionRun) -> bool:
+        """Insert the approved start once. The shared caller must also read it back."""
+        self.authorize_execution(self.attempt, start, None)
+        self._pending = "start"
+        ack = self.store._call(
+            "EXEC dbo.usp_StartExecution @ExecutionRunID=?, @PrincipalRef=?, @ReadOnly=0, @ActivityRef=?, "
+            "@AuthorizationRef=?, @Stage=?, @Mode=?, @StartedAt=?, @EvidenceCaptureID=?, @ReportRunID=?, "
+            "@SectionID=?, @ParentExecutionRunID=?, @RetryOfExecutionRunID=?",
+            (start.execution_id, start.principal_ref, start.activity_ref, start.authorization_ref, start.stage,
+             start.mode, start.started_at.isoformat(), start.capture_id, start.report_run_id, start.section_id,
+             start.parent_id, start.retry_of))
+        if ack != (start.execution_id, "Running"):
+            raise RuntimeError("Start not acknowledged.")
+        self._start = start
+        return True
+
+    # Only the database can couple a failed transition and its error in one transaction.
+    def confirm_outcome(self, execution_id: str, code: str) -> bool:
+        """Send one controlled finish; never issue a second client-side log call."""
+        start = self._start
+        if start is None or execution_id != start.execution_id or code not in VALIDATION_OUTCOMES:
+            raise PermissionError("Unbound tracking outcome.")
+        self.authorize_execution(self.attempt, start, code)
+        self._pending = "finish"
+        ack = self.store._call(
+            "EXEC dbo.usp_EndExecution @ExecutionRunID=?, @PrincipalRef=?, @ActivityRef=?, "
+            "@AuthorizationRef=?, @StartedAt=?, @OutcomeCode=?, @ReceiptRef=?",
+            (execution_id, start.principal_ref, start.activity_ref, start.authorization_ref,
+             start.started_at.isoformat(), code, self.receipt_ref if code == "VALIDATED" else None))
+        status = {"VALIDATED": "Succeeded", "DENIED": "Rejected"}.get(code, "Failed")
+        if ack is None or len(ack) != 3 or ack[:2] != (execution_id, status):
+            raise RuntimeError("Finish not acknowledged.")
+        self._end_ack = _sql_utc(ack[2])
+        return True
+
+
+# Match the direct Bronze caller's execution_tracker interface without adding a notebook parameter.
+def discovery_tracker(store: ExecutionDatabase, attempt: RegistrationAttempt, *, mode: str,
+                      receipt_ref: str) -> SqlExecutionTracker:
+    """Bind an approved interactive or pipeline discovery, not a verified inventory write."""
+    _execution_reference(receipt_ref, limit=256)
+    tracker = SqlExecutionTracker(store=store, attempt=attempt, stage="discovery", mode=mode, receipt_ref=receipt_ref)
+    tracker.confirm_attempt(store.runtime.context)
+    return tracker
+
+
 # Call explicitly after loading the shared notebook; a reference run must not emit output.
 def shared_readiness() -> str:
     """Describe local definition readiness without invoking any host service."""
@@ -1282,7 +1719,8 @@ def shared_readiness() -> str:
                 "ManifestMetadata", "FileFacts", "manifest_index", "eligible_manifest", "file_issue", "original_filename",
                 "occurrence_chains", "scoped_receipt", "require_scoped_inventory", "allowed_cases",
                 "search_refinement_limit", "folder_status",
-                "trusted_registration_request", "confirm_validation_outcome")
+                "trusted_registration_request", "confirm_validation_outcome", "ExecutionRun", "track_execution",
+                "ExecutionDatabase", "SqlExecutionTracker", "discovery_tracker")
     if (globals().get("CONTRACT_VERSION") != "1" or not globals().get("RUNTIME_LIBRARY")
             or not all(callable(globals().get(name)) for name in required)):
         raise RuntimeError("Shared validation definitions are incomplete.")
