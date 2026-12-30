@@ -732,6 +732,7 @@ if globals().get("_review_route") not in ("reviewed", "pipeline"):
 # - **Stop** on denied access, inconsistent records, failed lookup or missing tracking.
 # - **Retry:** Reconcile the prior attempt before a new authorized, linked attempt. Changed evidence needs a new capture.
 
+
 # CELL ********************
 
 if globals().get("_review_route") in ("reviewed", "interactive"):
