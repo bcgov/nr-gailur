@@ -13,7 +13,8 @@ CREATE PROCEDURE [dbo].[usp_StartExecution]
     @ReportRunID NVARCHAR(MAX) = NULL,
     @SectionID NVARCHAR(MAX) = NULL,
     @ParentExecutionRunID NVARCHAR(MAX) = NULL,
-    @RetryOfExecutionRunID NVARCHAR(MAX) = NULL
+    @RetryOfExecutionRunID NVARCHAR(MAX) = NULL,
+    @BaselineCaptureID NVARCHAR(MAX) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -29,6 +30,35 @@ BEGIN
             OR @ExecutionRunID IS NULL OR DATALENGTH(@ExecutionRunID) > 256
             OR DATALENGTH(@ExecutionRunID) <> 2 * LEN(@ExecutionRunID)
             THROW 51001, 'Invalid execution scope.', 1;
+
+        -- A running writer can check one content-addressed baseline without table SELECT rights.
+        IF @BaselineCaptureID IS NOT NULL
+        BEGIN
+            IF @ReadOnly <> 1 OR DATALENGTH(@BaselineCaptureID) <> 86
+                OR LEFT(@BaselineCaptureID, 7) COLLATE Latin1_General_100_BIN2 <> N'bronze-'
+                OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(@BaselineCaptureID, 8, 36)) IS NULL
+                OR DATALENGTH(@AuthorizationRef) <> 2 * LEN(@AuthorizationRef)
+                OR DATALENGTH(@ActivityRef) <> 2 * LEN(@ActivityRef)
+                OR NOT EXISTS (SELECT 1 FROM dbo.ExecutionRuns
+                    WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
+                      AND Stage = 'inventory' AND Status = 'Running' AND EvidenceCaptureID IS NULL
+                      AND AuthorizationRef = @AuthorizationRef AND ActivityRef = @ActivityRef)
+                THROW 51008, 'Inventory reservation not confirmed.', 1;
+
+            -- A foreign or conflicting receipt must not be disclosed or treated as a new capture.
+            IF EXISTS (SELECT 1 FROM dbo.ExecutionRuns
+                WHERE Stage = 'inventory' AND EvidenceCaptureID = @BaselineCaptureID
+                  AND (PrincipalRef <> @PrincipalRef OR AuthorizationRef IS DISTINCT FROM @AuthorizationRef
+                       OR Status <> 'Succeeded'))
+                THROW 51020, 'Inventory history needs reconciliation.', 1;
+            -- Exactly one pair: two NULLs mean absent. No row means conflicting receipts.
+            SELECT MIN(StartedAt), MIN(ReceiptRef)
+            FROM dbo.ExecutionRuns
+            WHERE Stage = 'inventory' AND Status = 'Succeeded' AND EvidenceCaptureID = @BaselineCaptureID
+              AND PrincipalRef = @PrincipalRef AND AuthorizationRef = @AuthorizationRef
+            HAVING COUNT(DISTINCT ReceiptRef) <= 1;
+            RETURN;
+        END;
 
         IF @ReadOnly = 1
         BEGIN
@@ -61,6 +91,13 @@ BEGIN
             THROW 51002, 'Invalid start fields.', 1;
 
         BEGIN TRANSACTION;
+        -- Serialize both Delta targets. A lost start or an unresolved failure is not a retry.
+        IF @Stage = N'inventory' AND EXISTS
+            (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
+             WHERE Stage = 'inventory' AND (Status = 'Running'
+                 OR (AuthorizationRef = @AuthorizationRef AND Status IN ('Failed', 'Rejected'))))
+            THROW 51009, 'Reconcile inventory before starting another attempt.', 1;
+
         IF EXISTS (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
                    WHERE ExecutionRunID = @ExecutionRunID)
             THROW 51003, 'Attempt exists. Reconcile before retrying.', 1;
