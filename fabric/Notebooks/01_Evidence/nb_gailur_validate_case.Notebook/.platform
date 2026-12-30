@@ -3,7 +3,7 @@
   "metadata": {
     "type": "Notebook",
     "displayName": "nb_gailur_validate_case",
-    "description": "GAILUR-061 | Validate one scoped capture and its prefill for interactive registration or a trusted pipeline. No live provider."
+    "description": "Check a case and its TANTALIS prefill before preparing evidence or reviewing a report."
   },
   "config": {
     "version": "2.0",

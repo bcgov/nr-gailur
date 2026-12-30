@@ -3,7 +3,7 @@
   "metadata": {
     "type": "Notebook",
     "displayName": "nb_gailur_shared",
-    "description": "Shared validation types and scoped registration helpers. Load once per caller session."
+    "description": "Use the same checks for case records, permissions and settings across notebooks."
   },
   "config": {
     "version": "2.0",
