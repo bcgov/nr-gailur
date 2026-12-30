@@ -14,10 +14,10 @@
 # # nb_gailur_validate_case
 # **GAILUR-032 / 061 | Case lookup and prefill validation | Integration draft**
 # **Purpose:** Check a case and its TANTALIS prefill before evidence preparation or report validation. This notebook does not draft a report.
-# **No-data review:** In a fresh, unbound direct interactive session, leave `CaseID` blank. Select sections 1–6 once, including the single shared reference, then run only the labelled section 7 cell and stop. **Do not use Run all.** Enter only `PROBE` at the hidden prompt. No edits or additional parameters. The review never reads settings, calls a provider or starts a case. Unexpected bindings block the probe.
-# **Input:** `CaseID` is a required string of ASCII digits for a case lookup. Preserve leading zeros. The saved default `""` is not a case. A direct pipeline supplies the parameter; an authorized interactive user leaves it blank and enters the ID once at the masked prompt. Never save an ID in source.
+# **No-case checks:** In a fresh, unbound direct interactive session, leave both parameters blank. Select sections 1–6 once, including the shared reference. Choose 7 for readiness OR skip 7 and choose 7A for settings. Stop there. Default interactive Run all checks readiness only. Neither check prompts, starts tracking, looks up a case or continues into operations.
+# **Inputs:** Both strings default to `""`. `CaseID` is the sole business parameter: a direct pipeline must supply ASCII digits, preserving leading zeros. Never save an ID in source. `SmokeMode` selects only `Readiness` or `Settings` for a separately authorized, unbound, noninteractive, nonpipeline direct job with blank `CaseID`. Leave it blank otherwise. No reference or nested runs.
 # **Setup and authority:** Load `nb_gailur_shared` once. `vl_gailur_runtime_settings.AllowedCaseIDs` must be a semicolon-separated string of unique IDs with no empty entries. Eligibility is not authorization. The host supplies identity, purpose, current grants, capture and cutoff. No live provider is bundled.
-# **Separate interactive registration:** Only with independent approval, use a new session and the section 8 instructions. `registration_services` must confirm a direct session, verified prompt privacy and an existing tracked attempt. Registration validates metadata only. It sends the execution reference and a controlled outcome to the tracking service. Success prints only a validation message and `Matched` or `Absent` after acknowledgement.
+# **Separate interactive registration:** Blocked without an independently verified private input host. In a new approved session follow section 8. `registration_services` must confirm the direct session, input privacy and existing tracked attempt. Registration validates metadata only. It sends the execution reference and a controlled outcome to tracking. Success prints only a validation message and `Matched` or `Absent` after acknowledgement.
 # **Pipeline:** `trusted_case_request` supplies the request. Preparation and report checks need an exact process grant and independently verified 030 controls, not a staff-selected policy list. On success `notebookutils.notebook.exit` returns JSON to the authorized caller: `Status`, `CaseID`, `EvidenceCaptureID`, `CutoffAt` (ISO 8601 with offset) and `PrefillStatus`, all strings. Do not log this result.
 # **Limits and retry:** No direct SQL, file writes, extraction or downstream trigger. Stop on invalid context, denied access, inconsistent metadata, failed lookup or missing required tracking. Only a verified empty **template** inventory permits `Absent` for registration or preparation; reporting requires a match. Reauthorize a new linked attempt for unchanged evidence. Changed evidence needs a new capture. No result authorizes processing.
 # **Offline:** Without `notebookutils`, the blank parameter runs input checks only. It does not validate a case or prove Fabric connectivity.
@@ -25,13 +25,14 @@
 
 # MARKDOWN ********************
 
-# ## 1. Case identifier
-# Keep this a string. Leading zeros are significant. Do not store operational values in the notebook.
+# ## 1. Case identifier and optional job check
+# Supply at most one parameter at runtime. Never edit these defaults. A check cannot grant access.
 
 # PARAMETERS CELL ********************
 
-# nb_gailur_validate_case | Pipeline parameter only. Leave blank for the interactive prompt.
+# nb_gailur_validate_case | Business input for pipelines; diagnostic selector for jobs only.
 CaseID = ""
+SmokeMode = ""
 
 # METADATA ********************
 
@@ -64,9 +65,8 @@ CaseID = ""
 
 # CELL ********************
 
-import getpass
 import json
-import warnings
+from multiprocessing.pool import ThreadPool
 from dataclasses import dataclass
 from typing import Callable, Literal
 
@@ -85,14 +85,17 @@ class CaseCancelled(CaseBlocked):
     """The operator cancelled input or interrupted a confirmed registration."""
 
 
-class InputUnavailable(CaseBlocked):
-    """A private prompt cannot be provided; never fall back to echoed input."""
+class ReadFailed(CaseBlocked):
+    """The bounded read failed or timed out without a usable result."""
 
 
-if not globals().get("RUNTIME_LIBRARY") or globals().get("CONTRACT_VERSION") != "1" or not all(callable(globals().get(name)) for name in (
+READ_TIMEOUT_SECONDS = 10
+
+
+if globals().get("RUNTIME_LIBRARY") != "vl_gailur_runtime_settings" or globals().get("CONTRACT_VERSION") != "1" or not all(callable(globals().get(name)) for name in (
     "Capture", "Occurrence", "AccessScope", "ProcessingApproval",
     "require_authorized", "eligible", "shared_readiness", "_approval_reference",
-    "allowed_cases", "RegistrationAttempt", "RegistrationReceipt", "RegistrationInventory",
+    "allowed_cases", "search_refinement_limit", "folder_status", "RegistrationAttempt", "RegistrationReceipt", "RegistrationInventory",
     "eligible_manifest", "manifest_index", "require_scoped_inventory", "trusted_registration_request", "confirm_validation_outcome",
 )):
     raise CaseBlocked("The shared validation reference is missing or incompatible.")
@@ -356,13 +359,15 @@ def case_readiness() -> str:
 
 # Identify a direct Fabric run. Runtime flags route the call but never authorize a case.
 def execution_mode(context) -> str:
-    """Return interactive or pipeline only for an unambiguous direct invocation."""
+    """Distinguish a direct pipeline, interactive session or unattended context."""
     workspace = context["currentWorkspaceId"]
     if (context["isReferenceRun"] is not False or context.get("parentRunId") or context.get("rootRunId")
             or type(workspace) is not str or not workspace or workspace.strip() != workspace or workspace == "*"):
         raise CaseBlocked(DENIED)
     if context["isForPipeline"] is True and context["isForInteractive"] is False:
         return "pipeline"
+    if context["isForPipeline"] is False and context["isForInteractive"] is False:
+        return "unattended"
     if context["isForPipeline"] is not False or context["isForInteractive"] is not True:
         raise CaseBlocked(DENIED)
     for field in ("userId", "activityId", "currentWorkspaceId"):
@@ -372,18 +377,32 @@ def execution_mode(context) -> str:
     return "interactive"
 
 
-# Keep manual input local to the call. Never permit getpass to fall back to echoed input.
-def prompt_case_id(prompt: str = "CaseID (hidden): ") -> str:
-    """Return the entered text unchanged or stop if hidden input is unavailable."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
+# Bound the driver wait, not the underlying SDK call. Never retrieve a worker exception.
+def bounded_read(read, *args):
+    """Return one read result or a fixed failure. A timeout requires session disposal."""
+    # A host cancellation must not escape a worker thread or print its traceback.
+    def invoke():
+        """Keep an interrupted private read distinct from a transport failure."""
         try:
-            return getpass.getpass(prompt)
+            return False, read(*args)
         except (EOFError, KeyboardInterrupt):
-            failure = CaseCancelled("Input cancelled. No lookup performed.")
-        except (getpass.GetPassWarning, OSError, RuntimeError):
-            failure = InputUnavailable("Private input is unavailable. No case lookup performed.")
-    raise failure from None
+            return True, None
+
+    with ThreadPool(1) as pool:
+        pending = pool.apply_async(invoke)
+        try:
+            pending.wait(READ_TIMEOUT_SECONDS)
+        except KeyboardInterrupt:
+            cancelled, value = True, None
+        else:
+            if not pending.ready():
+                raise ReadFailed("Read timed out. Stop and discard the session.")
+            if not pending.successful():
+                raise ReadFailed("Read failed or returned invalid settings. Stop and discard the session.")
+            cancelled, value = pending.get()
+    if cancelled:
+        raise CaseCancelled("Read cancelled. Stop and discard the session.")
+    return value
 
 
 # Require the adapter's independent manual approval and audited attempt for this identity and activity.
@@ -398,52 +417,71 @@ def require_manual_scope(request: Request, context) -> None:
     _approval_reference(request.manual_execution_id)
 
 
-# Probe only a public test word. A matching response does not prove masking or log privacy.
-def probe_private_input() -> str:
-    """Check transport with PROBE only; verify masking and retention independently."""
-    if "notebookutils" not in globals() or CaseID != "":
-        raise CaseBlocked(DENIED)
-    try:
-        shared_readiness()
-        mode = execution_mode(notebookutils.runtime.context)
-    except (AttributeError, LookupError, TypeError, RuntimeError):
-        mode = None
-    if mode != "interactive":
-        raise CaseBlocked(DENIED)
-    if prompt_case_id("Non-sensitive test only. Enter PROBE: ") != "PROBE":
-        raise CaseBlocked("Input probe failed. No lookup performed.")
-    return "Probe received. Verify masking and retention separately. No case checked."
+# Read all four active properties once, returning nothing until the entire check passes.
+def settings_summary():
+    """Return aggregate diagnostics only, never IDs, URLs or destination approval."""
+    library = notebookutils.variableLibrary.getLibrary(RUNTIME_LIBRARY)
+    count = len(allowed_cases(library.AllowedCaseIDs))
+    if not count:
+        raise ValueError("Invalid eligibility configuration.")
+    return {"AllowedCaseCount": count, "MaxSearchRefinements": search_refinement_limit(library),
+            "RefinementType": "Integer", "CitationBase": folder_status(library.SharePointCitationBaseUrl),
+            "OutputFolder": folder_status(library.SharePointOutputFolderUrl)}
 
 
-# Only a direct pipeline with its own supplied ID may skip the interactive review.
-def run_no_data_review() -> str:
-    """Report readiness and exercise only the synthetic prompt, or defer a direct pipeline."""
+# Reject a missing business parameter before touching settings or a pipeline adapter.
+def require_pipeline_id():
+    """Allow only an exact text ID and no diagnostic selection."""
+    if (type(SmokeMode) is not str or SmokeMode != "" or type(CaseID) is not str
+            or not CaseID.isascii() or not CaseID.isdigit()):
+        raise CaseBlocked(DENIED)
+
+
+# Route once before any settings read. Section 7A rechecks the context before consuming a job selection.
+def review_route(section: str) -> str:
+    """Permit one isolated check, or defer only a valid direct pipeline to section 8."""
+    if type(CaseID) is not str or type(SmokeMode) is not str:
+        raise CaseBlocked(DENIED)
+    bound = any(name in globals() for name in ("registration_services", "trusted_case_request", "private_case_input"))
     if "notebookutils" not in globals():
-        if CaseID != "":
+        if section != "Readiness" or CaseID or SmokeMode or bound:
             raise CaseBlocked(DENIED)
         check_inputs()
         print("Offline input checks passed. No case lookup performed.")
         return "reviewed"
     try:
         mode = execution_mode(notebookutils.runtime.context)
-        shared_readiness()
-    except (AttributeError, LookupError, TypeError, RuntimeError, OSError):
+        if mode == "pipeline":
+            shared_readiness()
+        else:
+            readiness = case_readiness()
+    except (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError):
         mode = None
-    if mode == "pipeline":
-        if type(CaseID) is not str or not CaseID.isascii() or not CaseID.isdigit():
-            raise CaseBlocked(DENIED)
+    if section == "Readiness" and mode == "pipeline":
+        require_pipeline_id()
         return "pipeline"
-    if (mode != "interactive" or CaseID != "" or "registration_services" in globals()
-            or "trusted_case_request" in globals()):
-        raise CaseBlocked("No-data review requires a fresh, unbound interactive session and blank CaseID.")
-    print(case_readiness())
-    print(probe_private_input())
+    if CaseID or bound:
+        raise CaseBlocked(DENIED)
+    if mode == "unattended" and section == "Readiness" and SmokeMode == "Settings":
+        return "settings_pending"
+    if not ((mode == "interactive" and SmokeMode == "") or (mode == "unattended" and SmokeMode == section)):
+        raise CaseBlocked(DENIED)
+    result = {"SmokeMode": section, "Status": "PASS"}
+    if section == "Settings":
+        result.update(bounded_read(settings_summary))
+    if mode == "unattended":
+        notebookutils.notebook.exit(json.dumps(result))
+    else:
+        print(readiness if section == "Readiness" else json.dumps(result))
     return "reviewed"
 
 
 # Registration uses a pre-existing approved audit attempt, never a user-supplied override.
 def run_registration(context, services) -> None:
-    """Confirm the existing attempt, validate one prompted ID and acknowledge its outcome."""
+    """Confirm the existing attempt, validate one private ID and acknowledge its outcome."""
+    reader = globals().get("private_case_input")
+    if not callable(reader):
+        raise CaseBlocked("Verified private input is unavailable. Registration blocked.")
     failure = None
     try:
         if not all(callable(getattr(services, name, None)) for name in (
@@ -466,7 +504,8 @@ def run_registration(context, services) -> None:
         allowed = notebookutils.variableLibrary.getLibrary(RUNTIME_LIBRARY).AllowedCaseIDs
         if not allowed_cases(allowed):
             raise CaseBlocked(DENIED)
-        case_id = prompt_case_id()
+        case_id = bounded_read(reader, attempt, READ_TIMEOUT_SECONDS)
+        attempt.require_current(context)
         if not eligible(case_id, allowed):
             raise CaseBlocked(DENIED)
         request = trusted_registration_request(services, attempt, context, case_id, request_type=Request,
@@ -479,7 +518,7 @@ def run_registration(context, services) -> None:
         outcome, failure = "INVALID_PREFILL", CaseBlocked("The supplied prefill could not be verified.")
     except (KeyboardInterrupt, CaseCancelled):
         outcome, failure = "CANCELLED", CaseCancelled("Validation cancelled. No processing started.")
-    except InputUnavailable:
+    except ReadFailed:
         outcome, failure = "TECHNICAL_FAILURE", CaseBlocked(TECHNICAL)
     except CaseBlocked as error:
         outcome = "TECHNICAL_FAILURE" if str(error) == TECHNICAL else "DENIED"
@@ -504,12 +543,15 @@ def run_validation():
     try:
         context = notebookutils.runtime.context
         mode = execution_mode(context)
+        if type(SmokeMode) is not str or SmokeMode != "" or mode == "unattended":
+            raise CaseBlocked(DENIED)
         if "_review_route" in globals() and (_review_route != "pipeline" or mode != "pipeline"):
             raise CaseBlocked(DENIED)
         if mode == "interactive":
-            if CaseID != "" or "trusted_case_request" in globals():
+            if type(CaseID) is not str or CaseID != "" or "trusted_case_request" in globals():
                 raise CaseBlocked(DENIED)
             return run_registration(context, globals().get("registration_services"))
+        require_pipeline_id()
         if not callable(globals().get("trusted_case_request")):
             raise CaseBlocked("The trusted case lookup adapter is not available.")
         settings = notebookutils.variableLibrary.getLibrary(RUNTIME_LIBRARY)
@@ -542,17 +584,42 @@ def run_validation():
 
 # MARKDOWN ********************
 
-# ## 7. No-data readiness and masked input check
-# Select the cell below after sections 1–6 in a fresh direct interactive session. Leave `CaseID` blank. Enter only `PROBE`, never a case ID. Expect the readiness summary, missing operational bindings and a probe acknowledgement. A successful match proves input transport only. Independently confirm no echo, saved value, log or snapshot exposure. Clear outputs; stop here. Do not use Run all. If run accidentally, the review guard prevents interactive operations even after a failed or cancelled probe.
+# ## 7. Readiness only
+# Select after sections 1–6 in a fresh, unbound direct interactive session with blank parameters. Expect loaded definitions and missing operational bindings. No prompt or settings read. Stop here and clear outputs. A direct Readiness job returns JSON with string fields `SmokeMode=Readiness` and `Status=PASS`. A Settings job defers to 7A. Stop on any failure and discard the session.
 
 # CELL ********************
 
-# Block operational fall-through even if the prompt fails or the operator continues after interruption.
+# Block continuation before checking any context or dependency.
 if "_review_route" in globals():
     _review_route = "blocked"
     raise CaseBlocked("Start a fresh session for another review.")
 _review_route = "blocked"
-_review_route = run_no_data_review()
+_review_route = review_route("Readiness")
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+
+# MARKDOWN ********************
+
+# ## 7A. Settings only
+# For a separately approved settings read, start fresh, run 1–6 with both parameters blank, skip 7 and select only this cell. Stop here. A Settings job selects this check automatically. Wait at most 10 seconds for the same-workspace library. A timeout does not cancel the read: discard the session and reconcile before retrying.
+# Interactive output or job exit JSON: `SmokeMode=Settings`, `Status=PASS`, positive integer `AllowedCaseCount`, integer `MaxSearchRefinements` (0–2), `RefinementType=Integer`, and string `CitationBase` and `OutputFolder` statuses. Empty strings mean `NOT CONFIGURED`; `CONFIGURED` indicates syntax only, not access, approval or working links. Compare against the authorized revision separately. No raw values or partial results on failure.
+
+# CELL ********************
+
+# Never turn default Run all or a prior failed check into a settings read.
+if "_review_route" not in globals() or _review_route == "settings_pending":
+    _job_settings = "_review_route" in globals()
+    _review_route = "blocked"
+    if (_job_settings and SmokeMode != "Settings") or (not _job_settings and SmokeMode != ""):
+        raise CaseBlocked(DENIED)
+    _review_route = review_route("Settings")
+elif _review_route not in ("reviewed", "pipeline"):
+    raise CaseBlocked("Review did not complete. Stop and start a fresh session.")
 
 # METADATA ********************
 
@@ -564,7 +631,7 @@ _review_route = run_no_data_review()
 # MARKDOWN ********************
 
 # ## 8. Operational validation only — separate authorization required
-# A direct pipeline supplies its text ID and trusted adapter. For approved interactive registration, start a separate session, load sections 1–6 once, **skip section 7**, then run only the cell below with the independently bound registration service. Never change the code or clear the review guard. Only the approved registration route prompts for a real ID. Stop and reconcile any unconfirmed attempt before a new authorized retry.
+# A direct pipeline supplies its text ID and trusted adapter. For approved interactive registration, start fresh with blank parameters, load 1–6 once, **skip both 7 and 7A**, then select this cell only. Require independently bound `registration_services` and a verified session-only `private_case_input(attempt, timeout_seconds)` returning one text ID within 10 seconds. Neither is bundled. No keyboard fallback. Never clear the guard. Reconcile any unconfirmed attempt before a new authorized retry.
 
 # CELL ********************
 
@@ -572,7 +639,7 @@ if globals().get("_review_route") == "reviewed":
     pass  # The interactive review is complete; never enter operational validation.
 elif "_review_route" in globals() and _review_route != "pipeline":
     raise CaseBlocked("Review did not complete. Stop and start a fresh session.")
-elif "notebookutils" not in globals() and CaseID == "":
+elif "notebookutils" not in globals() and CaseID == "" and SmokeMode == "":
     check_inputs()
     print("Offline input checks passed. No case lookup performed.")
 else:
