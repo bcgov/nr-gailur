@@ -13,14 +13,15 @@
 
 # # nb_gailur_validate_case
 # **GAILUR-032 / 061 | Case lookup and prefill validation | Integration draft**
-# # **Purpose:** Check a case and its TANTALIS prefill before evidence preparation or report validation. This notebook does not draft a report.
-# # **No-data review:** In a fresh, unbound direct interactive session, leave `CaseID` blank. Select sections 1–6 once, including the single shared reference, then run only the labelled section 7 cell and stop. **Do not use Run all.** Enter only `PROBE` at the hidden prompt. No edits or additional parameters. The review never reads settings, calls a provider or starts a case. Unexpected bindings block the probe.
-# # **Input:** `CaseID` is a required string of ASCII digits for a case lookup. Preserve leading zeros. The saved default `""` is not a case. A direct pipeline supplies the parameter; an authorized interactive user leaves it blank and enters the ID once at the masked prompt. Never save an ID in source.
-# # **Setup and authority:** Load `nb_gailur_shared` once. `vl_gailur_runtime_settings.AllowedCaseIDs` must be a semicolon-separated string of unique IDs with no empty entries. Eligibility is not authorization. The host supplies identity, purpose, current grants, capture and cutoff. No live provider is bundled.
-# # **Separate interactive registration:** Only with independent approval, use a new session and the section 8 instructions. `registration_services` must confirm a direct session, verified prompt privacy and an existing tracked attempt. Registration validates metadata only. It sends the execution reference and a controlled outcome to the tracking service. Success prints only a validation message and `Matched` or `Absent` after acknowledgement.
-# # **Pipeline:** `trusted_case_request` supplies the request. Preparation and report checks need an exact process grant and independently verified 030 controls, not a staff-selected policy list. On success `notebookutils.notebook.exit` returns JSON to the authorized caller: `Status`, `CaseID`, `EvidenceCaptureID`, `CutoffAt` (ISO 8601 with offset) and `PrefillStatus`, all strings. Do not log this result.
-# # **Limits and retry:** No direct SQL, file writes, extraction or downstream trigger. Stop on invalid context, denied access, inconsistent metadata, failed lookup or missing required tracking. Only a verified empty **template** inventory permits `Absent` for registration or preparation; reporting requires a match. Reauthorize a new linked attempt for unchanged evidence. Changed evidence needs a new capture. No result authorizes processing.
-# # **Offline:** Without `notebookutils`, the blank parameter runs input checks only. It does not validate a case or prove Fabric connectivity.
+# **Purpose:** Check a case and its TANTALIS prefill before evidence preparation or report validation. This notebook does not draft a report.
+# **No-data review:** In a fresh, unbound direct interactive session, leave `CaseID` blank. Select sections 1–6 once, including the single shared reference, then run only the labelled section 7 cell and stop. **Do not use Run all.** Enter only `PROBE` at the hidden prompt. No edits or additional parameters. The review never reads settings, calls a provider or starts a case. Unexpected bindings block the probe.
+# **Input:** `CaseID` is a required string of ASCII digits for a case lookup. Preserve leading zeros. The saved default `""` is not a case. A direct pipeline supplies the parameter; an authorized interactive user leaves it blank and enters the ID once at the masked prompt. Never save an ID in source.
+# **Setup and authority:** Load `nb_gailur_shared` once. `vl_gailur_runtime_settings.AllowedCaseIDs` must be a semicolon-separated string of unique IDs with no empty entries. Eligibility is not authorization. The host supplies identity, purpose, current grants, capture and cutoff. No live provider is bundled.
+# **Separate interactive registration:** Only with independent approval, use a new session and the section 8 instructions. `registration_services` must confirm a direct session, verified prompt privacy and an existing tracked attempt. Registration validates metadata only. It sends the execution reference and a controlled outcome to the tracking service. Success prints only a validation message and `Matched` or `Absent` after acknowledgement.
+# **Pipeline:** `trusted_case_request` supplies the request. Preparation and report checks need an exact process grant and independently verified 030 controls, not a staff-selected policy list. On success `notebookutils.notebook.exit` returns JSON to the authorized caller: `Status`, `CaseID`, `EvidenceCaptureID`, `CutoffAt` (ISO 8601 with offset) and `PrefillStatus`, all strings. Do not log this result.
+# **Limits and retry:** No direct SQL, file writes, extraction or downstream trigger. Stop on invalid context, denied access, inconsistent metadata, failed lookup or missing required tracking. Only a verified empty **template** inventory permits `Absent` for registration or preparation; reporting requires a match. Reauthorize a new linked attempt for unchanged evidence. Changed evidence needs a new capture. No result authorizes processing.
+# **Offline:** Without `notebookutils`, the blank parameter runs input checks only. It does not validate a case or prove Fabric connectivity.
+
 
 # MARKDOWN ********************
 
@@ -121,6 +122,7 @@ MISSING = "No TANTALIS-prefilled Word template was found for this case."
 # only after verifying the full scoped template inventory, even when `templates` is empty.
 # Any other value or a missing flag blocks validation before any template is interpreted.
 # Lookup timeouts, connection failures and runtime errors are technical failures; permission errors are denials.
+
 
 # CELL ********************
 
