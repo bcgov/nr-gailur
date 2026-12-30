@@ -12,21 +12,20 @@
 # MARKDOWN ********************
 
 # # nb_gailur_validate_case
-# **GAILUR-032 / 061 | Case lookup and prefill validation | Integration draft**
-# **Purpose:** Check a case and its TANTALIS prefill before evidence preparation or report validation. This notebook does not draft a report.
-# **No-case checks:** In a fresh, unbound direct interactive session, leave both parameters blank. Select sections 1–6 once, including the shared reference. Choose 7 for readiness OR skip 7 and choose 7A for settings. Stop there. Default interactive Run all checks readiness only. Neither check prompts, starts tracking, looks up a case or continues into operations.
-# **Inputs:** Both strings default to `""`. `CaseID` is the sole business parameter: a direct pipeline must supply ASCII digits, preserving leading zeros. Never save an ID in source. `SmokeMode` selects only `Readiness` or `Settings` for a separately authorized, unbound, noninteractive, nonpipeline direct job with blank `CaseID`. Leave it blank otherwise. No reference or nested runs.
-# **Setup and authority:** Load `nb_gailur_shared` once. `vl_gailur_runtime_settings.AllowedCaseIDs` must be a semicolon-separated string of unique IDs with no empty entries. Eligibility is not authorization. The host supplies identity, purpose, current grants, capture and cutoff. No live provider is bundled.
-# **Separate interactive registration:** Blocked without an independently verified private input host. In a new approved session follow section 8. `registration_services` must confirm the direct session, input privacy and existing tracked attempt. Registration validates metadata only. It sends the execution reference and a controlled outcome to tracking. Success prints only a validation message and `Matched` or `Absent` after acknowledgement.
-# **Pipeline:** `trusted_case_request` supplies the request. Preparation and report checks need an exact process grant and independently verified 030 controls, not a staff-selected policy list. On success `notebookutils.notebook.exit` returns JSON to the authorized caller: `Status`, `CaseID`, `EvidenceCaptureID`, `CutoffAt` (ISO 8601 with offset) and `PrefillStatus`, all strings. Do not log this result.
-# **Limits and retry:** No direct SQL, file writes, extraction or downstream trigger. Stop on invalid context, denied access, inconsistent metadata, failed lookup or missing required tracking. Only a verified empty **template** inventory permits `Absent` for registration or preparation; reporting requires a match. Reauthorize a new linked attempt for unchanged evidence. Changed evidence needs a new capture. No result authorizes processing.
-# **Offline:** Without `notebookutils`, the blank parameter runs input checks only. It does not validate a case or prove Fabric connectivity.
+# Check whether a case and its TANTALIS prefill are ready for evidence preparation or report review.
+# - **Without a case:** Start a fresh interactive session without operational services. Leave both parameters blank and run sections 1–6 once.
+# - **Repeat as needed:** Run 7 for readiness or 7A for settings and test ID eligibility. Switch between them in the same session.
+# - **Run all:** In this session, it checks readiness and opens the panel without reading settings or starting a case.
+# - **With a case:** Follow section 8 in a separate, authorized session. The result is a validation status, not a report.
 
 
 # MARKDOWN ********************
 
 # ## 1. Case identifier and optional job check
-# Supply at most one parameter at runtime. Never edit these defaults. A check cannot grant access.
+# - **Defaults:** Both parameters are strings saved as `""`. Supply at most one at runtime. Do not edit the saved values.
+# - **Pipeline:** Supply `CaseID` as ASCII digits, including any leading zeros. Leave `SmokeMode` blank. A missing ID stops the pipeline.
+# - **Unattended check:** Set `SmokeMode` to `Readiness` or `Settings` with blank `CaseID`. Use an approved direct job without a pipeline or operational services.
+# - **Interactive session:** Leave both blank. Do not invoke this notebook as a reference or nested run.
 
 # PARAMETERS CELL ********************
 
@@ -43,9 +42,9 @@ SmokeMode = ""
 
 # MARKDOWN ********************
 
-# ## Shared contracts
-# Load the shared definitions once in the caller context before creating any records.
-# Stop on a missing reference. Do not continue with cached definitions or local imports.
+# ## Load the shared checks
+# - Load `nb_gailur_shared` once in this session before creating records. The reference produces no output.
+# - If the reference fails, stop. Do not use cached definitions or local imports.
 
 # CELL ********************
 
@@ -60,8 +59,10 @@ SmokeMode = ""
 
 # MARKDOWN ********************
 
-# ## 2. Load validation dependencies and failure messages
-# Trim the configured list, never the requested ID. A malformed list invalidates the whole setting.
+# ## 2. Load the checks and understand eligibility
+# - **Source:** `vl_gailur_runtime_settings.AllowedCaseIDs` must contain unique text IDs separated by semicolons.
+# - **Matching:** Ignore spaces around list entries, never around the requested ID. Empty, duplicate or invalid entries invalidate the whole list.
+# - **Access:** Eligibility does not grant permission to view or process a case.
 
 # CELL ********************
 
@@ -113,18 +114,19 @@ MISSING = "No TANTALIS-prefilled Word template was found for this case."
 
 # MARKDOWN ********************
 
-# ## 3. Trusted caller and Bronze receipt
-# These types are the integration boundary, not additional notebook parameters.
-# The caller supplies an authenticated identity, approved capture, current grants
-# and a scoped lookup. The lookup returns metadata only, never file contents.
-# For registration, the provider compares the immutable source with independent Bronze observations. Remove only approved, occurrence-specific exclusions from both eligible views. Retained exclusions must still match; never exclude a template.
-# Both registration modes require `registration_attempt: RegistrationAttempt`, `expected_receipt: RegistrationReceipt` and `BronzeReceipt.inventory: RegistrationInventory` (default `None` only for other purposes). Verify both metadata views for the current attempt and authorization, including checksum attestations, folders, ancestry, at least one retained original and exactly one reader record per filing. A matching pair of empty views is not evidence. This notebook does not open or hash files.
-# For `prepare` and `report`, the trusted host supplies `access_scope` and `execution_id` (nonempty strings), `processing_approval` and independently obtained `verified_approval` (`ProcessingApproval`). These default to `None` for registration only. Bind the exact capture, cutoff, application and review date, purpose, principal, inventory, disclosure, current grants and tracked attempt. Missing, expired or conflicting controls stop the lookup.
-# A manual shortlist could miss a provision. Discovery and applicability checks occur separately after authorization. This notebook neither searches the library nor decides authority. A policy or procedure cannot prove a case action.
-# The adapter must supply `BronzeReceipt.template_inventory_complete: bool`. Set it to `True`
-# only after verifying the full scoped template inventory, even when `templates` is empty.
-# Any other value or a missing flag blocks validation before any template is interpreted.
-# Lookup timeouts, connection failures and runtime errors are technical failures; permission errors are denials.
+# ## 3. Verify the case records in Bronze
+# - **Trusted inputs:** The host supplies the authenticated user, purpose, approved capture, cutoff and current grants. These are not notebook parameters.
+# - **Lookup:** Return metadata for the approved case only. This notebook does not open or hash files.
+# - **Registration:** Both routes require a `RegistrationAttempt`, a `RegistrationReceipt` and a `RegistrationInventory` in `BronzeReceipt.inventory`.
+# - **Inventory:** Compare the source with independent Bronze records for the same attempt and approval. Verify checksums, folders and parent links.
+# - **Completeness:** Require at least one retained original and exactly one reader record per filing.
+# - **Exclusions:** Remove only individually approved occurrences from both eligible lists. Retained exclusions must still match. Never exclude a template.
+# - **Templates:** Set `BronzeReceipt.template_inventory_complete` to `True` only after verifying the entire template inventory, even if empty. Otherwise validation stops.
+# ### Preparing evidence or reviewing a report
+# - **Required:** Supply nonempty `access_scope` and `execution_id` strings, plus `processing_approval` and an independent `verified_approval` (both `ProcessingApproval`).
+# - **Match:** Check the capture, cutoff, application, review date, purpose, user, inventory, disclosure, processing grant and tracked attempt.
+# - **Stop** before lookup if approval is missing, expired or inconsistent.
+# - **Policy review:** No shortlist is required. Policy discovery and applicability checks happen separately after approval. A policy does not prove a case action.
 
 
 # CELL ********************
@@ -242,9 +244,9 @@ def resolve_receipt(case_id: str, request: Request) -> BronzeReceipt:
 # MARKDOWN ********************
 
 # ## 4. Validate the prefill for the requested stage
-# A verified empty inventory allows registration and preparation with `Absent`, but blocks reporting.
-# Compare the trusted inspection result with the approved template occurrence.
-# GAILUR-007 separately verifies the two writable Word targets. There is no blank fallback.
+# - **Matched:** Compare the inspected prefill with the approved template, case, version and hash. Reporting requires a match.
+# - **Absent:** Only a verified empty template inventory allows registration or preparation without a prefill.
+# - **Stop** if the prefill is invalid. Never substitute a blank template. The two writable Word fields are checked separately.
 
 # CELL ********************
 
@@ -287,9 +289,10 @@ def prefill_status(request: Request, receipt: BronzeReceipt) -> str:
 
 # MARKDOWN ********************
 
-# ## 5. Shared validation entry point
-# Both modes call `validate_case`. The trusted purpose selects `RegistrationValidated`, `ReadyForPreparation` or `ReadyForReportChecks`. Registration cannot authorize preparation.
-# Denied, missing and ambiguous captures return the same failure. Do not log raw exceptions or inputs.
+# ## 5. Interpret the validation result
+# - **Success:** `validate_case` returns `RegistrationValidated`, `ReadyForPreparation` or `ReadyForReportChecks` for the approved purpose.
+# - **Limits:** Registration does not authorize preparation. No result starts another step, extracts content or writes files.
+# - **Failure:** Missing, ambiguous or inaccessible captures produce the same denial. Timeouts are technical errors. Do not log inputs or raw errors.
 
 # CELL ********************
 
@@ -325,14 +328,11 @@ def validate_case(case_id: str, *, allowed_case_ids: str, request: Request) -> d
 
 # MARKDOWN ********************
 
-# ## 6. Readiness, interactive validation and pipeline entry
-# The caller needs the shared notebook definitions and a separately reviewed trusted adapter.
-# The adapter resolves the trusted purpose, identity, scoped receipt and grants from the run,
-# not from user parameters. Its lookup must not open files or return unscoped metadata.
-# GAILUR-072 owns durable `ExecutionRuns` tracking. The interactive host acknowledges the outcome; the pipeline owns its own tracking. This notebook issues no SQL.
-# For interactive validation the adapter must independently verify the authenticated developer,
-# workspace, current activity, registration grant, case scope and approved audit attempt.
-# Only the registration adapter logic is included. The host must supply verified metadata and tracking services.
+# ## 6. Choose how to run the checks
+# - **Without a case:** Repeat 7 and 7A in any order. Neither starts tracking or continues to section 8. Use a new session for operations.
+# - **With a case:** The host must provide trusted services. For registration, verify the user, workspace, activity, case scope, grant and approved attempt.
+# - **Tracking:** The interactive host confirms the outcome in `ExecutionRuns`. The pipeline manages its own tracking. This notebook issues no SQL.
+# - **Outside Fabric:** Without `notebookutils`, blank parameters run local input checks only. This does not verify a case or Fabric connectivity.
 
 # CELL ********************
 
@@ -417,16 +417,98 @@ def require_manual_scope(request: Request, context) -> None:
     _approval_reference(request.manual_execution_id)
 
 
+# An invalid list is a configuration failure, never a negative membership result.
+def checked_case_ids(library):
+    """Parse the required text list without trimming the requested ID."""
+    entries = allowed_cases(library.AllowedCaseIDs)
+    if not entries:
+        raise ValueError("Invalid eligibility configuration.")
+    return entries
+
+
 # Read all four active properties once, returning nothing until the entire check passes.
 def settings_summary():
     """Return aggregate diagnostics only, never IDs, URLs or destination approval."""
     library = notebookutils.variableLibrary.getLibrary(RUNTIME_LIBRARY)
-    count = len(allowed_cases(library.AllowedCaseIDs))
-    if not count:
-        raise ValueError("Invalid eligibility configuration.")
-    return {"AllowedCaseCount": count, "MaxSearchRefinements": search_refinement_limit(library),
+    return {"AllowedCaseCount": len(checked_case_ids(library)), "MaxSearchRefinements": search_refinement_limit(library),
             "RefinementType": "Integer", "CitationBase": folder_status(library.SharePointCitationBaseUrl),
             "OutputFolder": folder_status(library.SharePointOutputFolderUrl)}
+
+
+# Validate the current session again on every click, not just when the panel opens.
+def diagnostic_context():
+    """Return the direct run mode only if the shared checks are available."""
+    try:
+        mode = execution_mode(notebookutils.runtime.context)
+        shared_readiness()
+    except (AttributeError, LookupError, NameError, TypeError, ValueError, RuntimeError, OSError):
+        mode = None
+    if (mode is None or globals().get("RUNTIME_LIBRARY") != "vl_gailur_runtime_settings"
+            or type(globals().get("CaseID")) is not str or type(globals().get("SmokeMode")) is not str):
+        raise CaseBlocked(DENIED)
+    if mode != "pipeline" and (CaseID or (mode == "interactive" and SmokeMode) or any(
+            name in globals() for name in ("registration_services", "trusted_case_request", "private_case_input"))):
+        raise CaseBlocked(DENIED)
+    return mode
+
+
+# Import display controls only for an explicitly interactive session.
+def show_settings_panel():
+    """Display two read-only actions. Rendering the panel never reads the library."""
+    global _settings_panel
+    try:
+        import ipywidgets as widgets
+        from IPython.display import display as show
+    except ImportError:
+        raise CaseBlocked("The interactive controls are unavailable. No settings read.") from None
+    settings = widgets.Button(description="Check settings")
+    field = widgets.Password(description="Test ID", continuous_update=False)
+    eligibility = widgets.Button(description="Check eligibility")
+    result = widgets.Label(value="Use only synthetic or publicly cleared test IDs.")
+    panel = widgets.VBox([settings, field, eligibility, result])
+
+    # Load only the current list. The worker never receives or retains the test ID.
+    def read_allowed_cases():
+        """Read eligibility independently of the refinement and folder settings."""
+        return checked_case_ids(notebookutils.variableLibrary.getLibrary(RUNTIME_LIBRARY))
+
+    # Consume input once. An obsolete panel must not start a read or change a newer session.
+    def check(button):
+        """Show only fixed messages or the validated aggregate settings summary."""
+        global _review_route
+        value = field.value if button is eligibility else ""
+        field.value = ""
+        if globals().get("_settings_panel") is not panel or globals().get("_review_route") != "interactive":
+            result.value = "Inactive panel. No settings read."
+            return
+        _review_route = "blocked"
+        settings.disabled = eligibility.disabled = field.disabled = True
+        result.value = "Checking..."
+        try:
+            if diagnostic_context() != "interactive":
+                raise CaseBlocked(DENIED)
+            if button is settings:
+                summary = bounded_read(settings_summary)
+                result.value = ("Eligible IDs: {AllowedCaseCount} | Refinements: {MaxSearchRefinements} "
+                                "({RefinementType}) | Citations: {CitationBase} | Output: {OutputFolder}").format(**summary)
+            elif not value.isascii() or not value.isdigit():
+                result.value = "Invalid ID. Enter digits only, without spaces."
+            else:
+                result.value = "Eligible" if value in bounded_read(read_allowed_cases) else "Not eligible"
+        except (ReadFailed, CaseCancelled) as error:
+            result.value = str(error)
+        except (CaseBlocked, KeyboardInterrupt):
+            result.value = "Check blocked. Stop and discard the session."
+        else:
+            _review_route = "interactive"
+            settings.disabled = eligibility.disabled = field.disabled = False
+        finally:
+            del value
+
+    settings.on_click(check)
+    eligibility.on_click(check)
+    _settings_panel = panel
+    show(panel)
 
 
 # Reject a missing business parameter before touching settings or a pipeline adapter.
@@ -437,42 +519,50 @@ def require_pipeline_id():
         raise CaseBlocked(DENIED)
 
 
-# Route once before any settings read. Section 7A rechecks the context before consuming a job selection.
+# Only interactive diagnostics can repeat. A failure must never reopen the operational path.
 def review_route(section: str) -> str:
-    """Permit one isolated check, or defer only a valid direct pipeline to section 8."""
-    if type(CaseID) is not str or type(SmokeMode) is not str:
-        raise CaseBlocked(DENIED)
-    bound = any(name in globals() for name in ("registration_services", "trusted_case_request", "private_case_input"))
+    """Route a repeatable check, a single unattended job or a direct pipeline."""
+    global _review_route
+    previous = globals().get("_review_route")
+    _review_route = "blocked"
+    if previous not in (None, "interactive", "settings_pending"):
+        raise CaseBlocked("Start a fresh session before continuing.")
+    if "_settings_panel" in globals():
+        _settings_panel.children[1].value = ""
+        if section == "Settings":
+            for control in _settings_panel.children:
+                control.close()
+            _settings_panel.close()
     if "notebookutils" not in globals():
-        if section != "Readiness" or CaseID or SmokeMode or bound:
+        if (previous is not None or section != "Readiness" or type(CaseID) is not str or CaseID
+                or type(SmokeMode) is not str or SmokeMode or any(name in globals() for name in (
+                    "registration_services", "trusted_case_request", "private_case_input"))):
             raise CaseBlocked(DENIED)
         check_inputs()
         print("Offline input checks passed. No case lookup performed.")
         return "reviewed"
-    try:
-        mode = execution_mode(notebookutils.runtime.context)
-        if mode == "pipeline":
-            shared_readiness()
+    mode = diagnostic_context()
+    if previous == "interactive" and mode != "interactive":
+        raise CaseBlocked(DENIED)
+    if previous == "settings_pending" and (mode != "unattended" or section != "Settings" or SmokeMode != section):
+        raise CaseBlocked(DENIED)
+    if mode == "interactive":
+        if section == "Readiness":
+            print(case_readiness())
         else:
-            readiness = case_readiness()
-    except (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError):
-        mode = None
+            show_settings_panel()
+        return "interactive"
     if section == "Readiness" and mode == "pipeline":
         require_pipeline_id()
         return "pipeline"
-    if CaseID or bound:
-        raise CaseBlocked(DENIED)
     if mode == "unattended" and section == "Readiness" and SmokeMode == "Settings":
         return "settings_pending"
-    if not ((mode == "interactive" and SmokeMode == "") or (mode == "unattended" and SmokeMode == section)):
+    if mode != "unattended" or SmokeMode != section or (section == "Settings" and previous != "settings_pending"):
         raise CaseBlocked(DENIED)
     result = {"SmokeMode": section, "Status": "PASS"}
     if section == "Settings":
         result.update(bounded_read(settings_summary))
-    if mode == "unattended":
-        notebookutils.notebook.exit(json.dumps(result))
-    else:
-        print(readiness if section == "Readiness" else json.dumps(result))
+    notebookutils.notebook.exit(json.dumps(result))
     return "reviewed"
 
 
@@ -585,15 +675,14 @@ def run_validation():
 # MARKDOWN ********************
 
 # ## 7. Readiness only
-# Select after sections 1–6 in a fresh, unbound direct interactive session with blank parameters. Expect loaded definitions and missing operational bindings. No prompt or settings read. Stop here and clear outputs. A direct Readiness job returns JSON with string fields `SmokeMode=Readiness` and `Status=PASS`. A Settings job defers to 7A. Stop on any failure and discard the session.
+# - **Interactive:** Leave both parameters blank. Run 1–6 once without operational services, then repeat this cell as needed. It never reads settings.
+# - **Expected:** The shared definitions loaded and the registration and pipeline services are absent.
+# - **Job:** A `Readiness` job returns JSON with `SmokeMode=Readiness` and `Status=PASS` as strings. A `Settings` job proceeds to 7A instead.
+# - **Next:** Stop or switch to 7A. Clear outputs. On failure, stop and discard the session.
 
 # CELL ********************
 
-# Block continuation before checking any context or dependency.
-if "_review_route" in globals():
-    _review_route = "blocked"
-    raise CaseBlocked("Start a fresh session for another review.")
-_review_route = "blocked"
+# Repeat readiness without enabling case validation.
 _review_route = review_route("Readiness")
 
 # METADATA ********************
@@ -605,21 +694,21 @@ _review_route = review_route("Readiness")
 
 # MARKDOWN ********************
 
-# ## 7A. Settings only
-# For a separately approved settings read, start fresh, run 1–6 with both parameters blank, skip 7 and select only this cell. Stop here. A Settings job selects this check automatically. Wait at most 10 seconds for the same-workspace library. A timeout does not cancel the read: discard the session and reconcile before retrying.
-# Interactive output or job exit JSON: `SmokeMode=Settings`, `Status=PASS`, positive integer `AllowedCaseCount`, integer `MaxSearchRefinements` (0–2), `RefinementType=Integer`, and string `CitationBase` and `OutputFolder` statuses. Empty strings mean `NOT CONFIGURED`; `CONFIGURED` indicates syntax only, not access, approval or working links. Compare against the authorized revision separately. No raw values or partial results on failure.
+# ## 7A. Check settings or test eligibility
+# - **Interactive:** After 1–6, run this cell to open the panel. Only a button click reads the library. Repeat either check or switch back to 7.
+# - **Check settings:** Read all four current settings and compare the summary with the approved configuration. No test ID is needed.
+# - **Check eligibility:** Enter a synthetic or publicly cleared test ID, including leading zeros. This checks only `AllowedCaseIDs`, not case existence or access.
+# - **Privacy:** The field masks input and clears on submission. Masking is not secure storage. Never enter a confidential ID or save widget state.
+# - **Job:** `SmokeMode=Settings` returns the summary as JSON with `SmokeMode=Settings` and `Status=PASS`. Jobs do not open the panel or check an ID.
+# - **Numbers:** `AllowedCaseCount` is a positive integer. `MaxSearchRefinements` is an integer from 0 to 2, with `RefinementType=Integer`.
+# - **Folders:** `CitationBase` and `OutputFolder` show `NOT CONFIGURED` for empty strings. `CONFIGURED` confirms syntax only, not access, approval or working links.
+# - **Stop** on a failed, interrupted or timed-out read. The 10-second wait does not cancel a slow read. Discard the session and check for outstanding work before retrying.
 
 # CELL ********************
 
-# Never turn default Run all or a prior failed check into a settings read.
-if "_review_route" not in globals() or _review_route == "settings_pending":
-    _job_settings = "_review_route" in globals()
-    _review_route = "blocked"
-    if (_job_settings and SmokeMode != "Settings") or (not _job_settings and SmokeMode != ""):
-        raise CaseBlocked(DENIED)
+# A pipeline or completed unattended check must not open interactive controls.
+if globals().get("_review_route") not in ("reviewed", "pipeline"):
     _review_route = review_route("Settings")
-elif _review_route not in ("reviewed", "pipeline"):
-    raise CaseBlocked("Review did not complete. Stop and start a fresh session.")
 
 # METADATA ********************
 
@@ -630,13 +719,20 @@ elif _review_route not in ("reviewed", "pipeline"):
 
 # MARKDOWN ********************
 
-# ## 8. Operational validation only — separate authorization required
-# A direct pipeline supplies its text ID and trusted adapter. For approved interactive registration, start fresh with blank parameters, load 1–6 once, **skip both 7 and 7A**, then select this cell only. Require independently bound `registration_services` and a verified session-only `private_case_input(attempt, timeout_seconds)` returning one text ID within 10 seconds. Neither is bundled. No keyboard fallback. Never clear the guard. Reconcile any unconfirmed attempt before a new authorized retry.
+# ## 8. Validate a case with separate authorization
+# - **Interactive registration:** Start fresh with blank parameters. Run 1–6 once, **skip both 7 and 7A**, then run this cell only. Never clear the guard.
+# - **Private input:** The host must supply `registration_services` and a verified, session-only `private_case_input(attempt, timeout_seconds)`.
+# - **Limit:** The host must return one text ID within 10 seconds. Never type or save an ID in the notebook. There is no keyboard fallback.
+# - **Confirmation:** Send only the execution reference and outcome code to tracking. After acknowledgement, display a validation message and `Matched` or `Absent`.
+# - **Pipeline:** Supply `CaseID`, leave `SmokeMode` blank and use `trusted_case_request`. Only the authorized caller receives the JSON from `notebookutils.notebook.exit`.
+# - **Output:** `Status`, `CaseID`, `EvidenceCaptureID`, `CutoffAt` (ISO 8601 with offset) and `PrefillStatus` are strings. Do not log the result.
+# - **Stop** on denied access, inconsistent records, failed lookup or missing tracking.
+# - **Retry:** Reconcile the prior attempt before a new authorized, linked attempt. Changed evidence needs a new capture.
 
 # CELL ********************
 
-if globals().get("_review_route") == "reviewed":
-    pass  # The interactive review is complete; never enter operational validation.
+if globals().get("_review_route") in ("reviewed", "interactive"):
+    pass  # Diagnostics cannot enter operational validation, even after repeated checks.
 elif "_review_route" in globals() and _review_route != "pipeline":
     raise CaseBlocked("Review did not complete. Stop and start a fresh session.")
 elif "notebookutils" not in globals() and CaseID == "" and SmokeMode == "":

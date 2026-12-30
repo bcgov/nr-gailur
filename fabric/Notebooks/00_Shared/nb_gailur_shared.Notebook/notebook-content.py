@@ -12,22 +12,18 @@
 # MARKDOWN ********************
 
 # # nb_gailur_shared
-# **GAILUR-032 / 033 | Shared validation and stage settings | Offline integration draft**
-# **Purpose:** Give evidence and reporting notebooks the same validation rules and Python types.
-# **Setup and use:** Python 3.11+ standard library, no wheel. Interactive and pipeline callers load `%run nb_gailur_shared` once before creating records. This is a reference, not a pipeline entry point. No operator parameters or live provider are bundled.
-# **Inputs:** The trusted host supplies a `Capture` (text IDs and offset-aware times), scoped `Occurrence` records and current `AccessScope` grants. Registration needs `RegistrationAttempt` and `RegistrationServices`. Preparation and report checks require current `ProcessingApproval`, not a preselected policy list. Rule selection takes compatible pairs, Silver history and a selection instant; `retry=None` means a new selection.
-# **Policy checks:** `PolicyVersion` identifies a reusable edition. `PolicyAssessment` records a candidate's disposition and rationale. `require_policies` checks a requirement-specific `PolicyReview` against independently verified facts and all authorized editions. Stop on missing, uncertain or superseded support. For a retry supply the original review. This notebook does not search, index, choose authority or verify final claims.
-# **Settings:** Operational checks read only the required `vl_gailur_runtime_settings` properties. `AllowedCaseIDs` is semicolon-separated text; `MaxSearchRefinements` is an integer from 0 to 2, subject to a lower approved cap. Citation and transfer helpers require approved folder URL strings. `SharePointOutputFolderUrl` is optional until transfer. No operational defaults.
-# **Outputs and effects:** Loading defines Python types and functions only. Calls return in-memory values such as a `frozenset[str]` of eligible IDs, a registration request or a tuple of `RuleReference` records. Registration helpers call host services for metadata and outcome acknowledgement. No direct file or SQL writes, notebook exit or permission grants.
-# **No-case review:** In a fresh, unbound interactive session select caller sections 1–6 once, including the silent reference, then choose 7 for readiness without settings or skip 7 and choose 7A for a bounded check of all four settings. Stop there. Neither prompts or starts a case. Folder status checks syntax only, never approval. Offline checks do not prove Fabric connectivity.
-# **Stop and retry:** Invalid eligibility yields an empty set or `False`. Stop on missing definitions, invalid records, mismatched authority or unconfirmed tracking. Use a fresh session and authorized attempt for unchanged evidence. Reuse the exact prior selection for a rule retry. Changed evidence needs a new capture. Reloading replaces class identities.
-# **Maintenance:** Edit `Deployment/intake_contracts.py` for code or `Deployment/build_shared_notebook.py` for headings. Regenerate with `python -B -m Deployment.build_shared_notebook`. Do not edit generated cells.
+# Use the same checks for case records, permissions and settings across notebooks.
+# - **Load once:** Use `%run nb_gailur_shared` before creating records. Do not run this notebook as a separate job.
+# - **Inputs:** Python 3.11 or later. No operator input or extra packages. The caller supplies trusted records and services.
+# - **Result:** Loading defines types and functions silently. It does not open a case, grant access or write data.
+# - **If loading fails:** Stop and start a fresh session. Check readiness in `nb_gailur_validate_case`.
 
 
 # MARKDOWN ********************
 
 # ## 1. Common checks
-# Check identifiers, literal paths, timestamps and original byte hashes.
+# - Check identifiers, paths, timestamps and file hashes before using a record.
+# - Stop if a required value is missing or invalid. Never substitute another record.
 
 # CELL ********************
 
@@ -134,7 +130,11 @@ def _timestamp(value: datetime) -> None:
 # MARKDOWN ********************
 
 # ## 2. Runtime settings
-# Validate only the setting needed by the consuming stage. No defaults.
+# - **Source:** Read only the settings needed for the current step from `vl_gailur_runtime_settings`. There are no defaults.
+# - **Eligibility:** `AllowedCaseIDs` is a semicolon-separated string of unique IDs. An invalid list returns an empty set or `False`.
+# - **Search:** `MaxSearchRefinements` must be an integer from 0 to 2, or less if the approved limit is lower.
+# - **Folders:** Check the syntax of `SharePointCitationBaseUrl` and `SharePointOutputFolderUrl` separately from approval.
+# - An empty URL means `NOT CONFIGURED`. The output folder is optional until transfer. Only use approved destinations.
 
 # CELL ********************
 
@@ -170,7 +170,7 @@ def eligible(case_id: object, allowed_case_ids: object) -> bool:
 
 # The cap limits extra attempts, not mandatory discovery passes. The setting is still required.
 def search_refinement_limit(settings: RuntimeSettings, *, approved_ceiling: int = MVP_REFINEMENT_CEILING) -> int:
-    """Return the configured integer only when it meets both the approved and MVP limits."""
+    """Return the configured integer only if it meets both the approved limit and the system cap."""
     if type(approved_ceiling) is not int or approved_ceiling < 0:
         raise ValueError("An approved search refinement ceiling is required.")
     limit = getattr(settings, "MaxSearchRefinements", None)
@@ -247,7 +247,9 @@ class _Contract:
 # MARKDOWN ********************
 
 # ## 3. Capture and filings
-# Keep the exact outer path and each part's own optional filename. Follow parent and native part IDs, not names.
+# - **Capture:** The host supplies a `Capture` with text IDs and timestamps that include a UTC offset.
+# - **Files:** Keep each `Occurrence` within that capture. Preserve the original path and each attachment's own filename, if supplied.
+# - **Relationships:** Match attachments by parent and part IDs, not by filename.
 
 # CELL ********************
 
@@ -399,7 +401,7 @@ def occurrence_chains(capture: Capture, filings: Iterable[Occurrence]) -> dict[s
 # MARKDOWN ********************
 
 # ## 4. Evidence locators
-# Identify exact source units for later citation checks.
+# - Identify the exact part of the source that a reviewer can check against a citation.
 
 # CELL ********************
 
@@ -461,14 +463,18 @@ class Locator(_Contract):
 # MARKDOWN ********************
 
 # ## 5. Processing authority and policy discovery
-# 030 verifies the capture, scope, dates, inventory, disclosure and audit independently of policy choice. Discover candidates across the authorized library so a shortlist cannot hide a provision. Compare PolicyReview to the independent assessment and original snapshot only after discovery. A selected provision is not a citation or evidence of a case action.
+# - **Approval:** Preparation and reporting require a current `ProcessingApproval` for the capture, scope, dates, inventory, disclosure and audit.
+# - **Coverage:** Check every authorized `PolicyVersion`, not just a shortlist. Each `PolicyAssessment` records a decision and its reason.
+# - **Review:** After discovery, `require_policies` compares the `PolicyReview` for each requirement with the independent assessment and original snapshot.
+# - **Stop** if support is missing, uncertain or superseded. Use the original review for a retry.
+# - These checks do not search the library or verify final claims. Selecting a provision neither cites it nor proves that an action took place.
 
 # CELL ********************
 
 # A case may enter preparation without predicting which provisions discovery will find.
 @dataclass(frozen=True, kw_only=True)
 class ProcessingApproval(_Contract):
-    """Restricted 030 evidence, supplied independently of policy discovery and operator input."""
+    """Proof of processing approval supplied independently of policy discovery and operator input."""
 
     capture: Capture
     principal_id: str
@@ -734,7 +740,9 @@ def require_policies(capture: Capture, review: PolicyReview, authorized: Iterabl
 # MARKDOWN ********************
 
 # ## 6. Rule pairs and Silver history
-# Resolve exact versions, hashes, section keys and selection time.
+# - **New selection:** Supply compatible rule pairs, Silver history and a selection time. Leave `retry=None`.
+# - **Result:** A tuple of `RuleReference` records identifies the versions, hashes and section keys.
+# - **Retry:** Reuse the exact prior selection rather than the latest rules.
 
 # CELL ********************
 
@@ -919,7 +927,7 @@ def select_rule_references(*, selected_at: datetime, requirements: dict[str, tup
 # MARKDOWN ********************
 
 # ## 7. Authorization
-# Require an exact current grant. These checks never grant access.
+# - Require current `AccessScope` grants for the exact user, action and capture. These checks never grant access.
 
 # CELL ********************
 
@@ -973,7 +981,11 @@ def require_authorized(request: AccessScope, grants: Iterable[AccessScope] | Non
 # MARKDOWN ********************
 
 # ## 8. Registration and tracking
-# Require source and observed ManifestMetadata for the same capture, execution and authorization. Compare complete filing, folder, reader and checksum facts by key, not count. Verify template grants separately. Require acknowledgement of the restricted attempt before reporting interactive success.
+# - **Inputs:** The host supplies a `RegistrationAttempt` and `RegistrationServices` for the authorized session.
+# - **Comparison:** Match source and observed `ManifestMetadata` for the same capture, execution and authorization.
+# - Compare files, folders, reader records and checksums by key, not count. Check template access separately.
+# - **Result:** The helpers build a registration request and use host services to confirm the outcome. Never report success without acknowledgement.
+# - **Retry:** Reconcile any unconfirmed attempt. Start a fresh session with a new authorized attempt. Changed evidence needs a new capture.
 
 # CELL ********************
 
@@ -1215,7 +1227,7 @@ class RegistrationServices(Protocol):
 VALIDATION_OUTCOMES = ("VALIDATED", "DENIED", "TECHNICAL_FAILURE", "INVALID_PREFILL", "CANCELLED")
 
 
-# Shared 072 boundary: accept only controlled codes, not exception text, input values or paths.
+# Send only approved outcome codes to tracking, never exception text, input values or paths.
 def confirm_validation_outcome(services: RegistrationServices, attempt: RegistrationAttempt, code: str) -> None:
     """Submit a controlled status for the existing attempt; stop if tracking is unconfirmed."""
     if type(code) is not str or code not in VALIDATION_OUTCOMES:
@@ -1242,7 +1254,7 @@ def trusted_registration_request(services: RegistrationServices, attempt: Regist
 
     # Defer even the metadata read until the common validator has checked the exact request.
     def lookup(selected: Capture) -> tuple:
-        """Return one independent read for comparison by the common 061 validator."""
+        """Return an independent inventory for the case validator to compare with the receipt."""
         attempt.require_current(context)
         if selected != capture:
             raise PermissionError("Registration unavailable.")
