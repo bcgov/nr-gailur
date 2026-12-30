@@ -12,24 +12,25 @@
 # MARKDOWN ********************
 
 # # nb_gailur_validate_case
-# Check whether a case and its TANTALIS prefill are ready for evidence preparation or report review.
-# - **Without a case:** Start a fresh interactive session without operational services. Leave both parameters blank and run sections 1–6 once.
-# - **Repeat as needed:** Run 7 for readiness or 7A for settings and test ID eligibility. Switch between them in the same session.
-# - **Run all:** In this session, it checks readiness and opens the panel without reading settings or starting a case.
-# - **With a case:** Follow section 8 in a separate, authorized session. The result is a validation status, not a report.
+# Check whether a pilot ID is on the eligibility list without opening a case.
+# - **Start:** Use a direct interactive session without operational services. Leave `SmokeMode` blank. Run sections 1–6 once, then 7.
+# - **CaseID:** Leave it blank for readiness, or use a publicly cleared pilot ID as text. Fabric may save edits and run history. Never enter a confidential ID.
+# - **Repeat:** Change `CaseID`, rerun the parameter cell, then run 7 again. Restore the blank default when finished.
+# - **Limits:** A match does not prove a case exists or grant access. Case and TANTALIS prefill validation require separate authorization in section 8.
 
 
 # MARKDOWN ********************
 
 # ## 1. Case identifier and optional job check
-# - **Defaults:** Both parameters are strings saved as `""`. Supply at most one at runtime. Do not edit the saved values.
+# - **Interactive:** Use only the `CaseID` below. Keep the quotes and any leading zeros. Leave both strings saved as `""`.
+# - **Privacy:** Fabric can retain the parameter cell even after you clear it. Use only publicly cleared pilot IDs. Do not commit a populated notebook.
 # - **Pipeline:** Supply `CaseID` as ASCII digits, including any leading zeros. Leave `SmokeMode` blank. A missing ID stops the pipeline.
 # - **Unattended check:** Set `SmokeMode` to `Readiness` or `Settings` with blank `CaseID`. Use an approved direct job without a pipeline or operational services.
-# - **Interactive session:** Leave both blank. Do not invoke this notebook as a reference or nested run.
+# - **Direct runs only:** Do not invoke this notebook as a reference or nested run.
 
 # PARAMETERS CELL ********************
 
-# nb_gailur_validate_case | Business input for pipelines; diagnostic selector for jobs only.
+# nb_gailur_validate_case | CaseID is text. Leave SmokeMode blank except for unattended checks.
 CaseID = ""
 SmokeMode = ""
 
@@ -329,7 +330,7 @@ def validate_case(case_id: str, *, allowed_case_ids: str, request: Request) -> d
 # MARKDOWN ********************
 
 # ## 6. Choose how to run the checks
-# - **Without a case:** Repeat 7 and 7A in any order. Neither starts tracking or continues to section 8. Use a new session for operations.
+# - **Diagnostics:** Section 7 uses the top `CaseID`. Section 7A is optional. Neither starts tracking or continues to section 8. Use a new session for operations.
 # - **With a case:** The host must provide trusted services. For registration, verify the user, workspace, activity, case scope, grant and approved attempt.
 # - **Tracking:** The interactive host confirms the outcome in `ExecutionRuns`. The pipeline manages its own tracking. This notebook issues no SQL.
 # - **Outside Fabric:** Without `notebookutils`, blank parameters run local input checks only. This does not verify a case or Fabric connectivity.
@@ -435,7 +436,7 @@ def settings_summary():
             "OutputFolder": folder_status(library.SharePointOutputFolderUrl)}
 
 
-# Validate the current session again on every click, not just when the panel opens.
+# Recheck the session before each diagnostic, including repeats after a parameter change.
 def diagnostic_context():
     """Return the direct run mode only if the shared checks are available."""
     try:
@@ -444,69 +445,73 @@ def diagnostic_context():
     except (AttributeError, LookupError, NameError, TypeError, ValueError, RuntimeError, OSError):
         mode = None
     if (mode is None or globals().get("RUNTIME_LIBRARY") != "vl_gailur_runtime_settings"
-            or type(globals().get("CaseID")) is not str or type(globals().get("SmokeMode")) is not str):
+            or "CaseID" not in globals() or type(globals().get("SmokeMode")) is not str):
         raise CaseBlocked(DENIED)
-    if mode != "pipeline" and (CaseID or (mode == "interactive" and SmokeMode) or any(
-            name in globals() for name in ("registration_services", "trusted_case_request", "private_case_input"))):
+    if mode == "interactive" and SmokeMode:
+        raise CaseBlocked(DENIED)
+    if mode == "unattended" and (type(CaseID) is not str or CaseID != ""):
+        raise CaseBlocked(DENIED)
+    if mode != "pipeline" and any(name in globals() for name in (
+            "registration_services", "trusted_case_request", "private_case_input")):
         raise CaseBlocked(DENIED)
     return mode
 
 
-# Import display controls only for an explicitly interactive session.
+# Keep the pilot check independent of folders, search limits and case providers.
+def read_allowed_cases():
+    """Fetch and validate only the current eligibility list for one bounded comparison."""
+    return checked_case_ids(notebookutils.variableLibrary.getLibrary(RUNTIME_LIBRARY))
+
+
+# Input mistakes are recoverable; a library failure must stop the session instead.
+def pilot_check(case_id: object) -> str:
+    """Report readiness or exact membership without displaying the supplied ID."""
+    if type(case_id) is str and case_id == "":
+        return case_readiness()
+    if type(case_id) is not str or not case_id.isascii() or not case_id.isdigit():
+        return "Invalid ID. Use quoted digits without spaces, then rerun the parameter cell and section 7."
+    return "Eligible" if case_id in bounded_read(read_allowed_cases) else "Not eligible"
+
+
+# Require a separate click so Run all never triggers the full settings read.
 def show_settings_panel():
-    """Display two read-only actions. Rendering the panel never reads the library."""
+    """Offer the optional four-setting summary without collecting another ID."""
     global _settings_panel
     try:
         import ipywidgets as widgets
         from IPython.display import display as show
     except ImportError:
-        raise CaseBlocked("The interactive controls are unavailable. No settings read.") from None
+        print("Optional settings control unavailable. No additional settings read.")
+        return
     settings = widgets.Button(description="Check settings")
-    field = widgets.Password(description="Test ID", continuous_update=False)
-    eligibility = widgets.Button(description="Check eligibility")
-    result = widgets.Label(value="Use only synthetic or publicly cleared test IDs.")
-    panel = widgets.VBox([settings, field, eligibility, result])
+    result = widgets.Label()
+    panel = widgets.VBox([settings, result])
 
-    # Load only the current list. The worker never receives or retains the test ID.
-    def read_allowed_cases():
-        """Read eligibility independently of the refinement and folder settings."""
-        return checked_case_ids(notebookutils.variableLibrary.getLibrary(RUNTIME_LIBRARY))
-
-    # Consume input once. An obsolete panel must not start a read or change a newer session.
+    # An obsolete button must not start a read or change a newer session.
     def check(button):
         """Show only fixed messages or the validated aggregate settings summary."""
         global _review_route
-        value = field.value if button is eligibility else ""
-        field.value = ""
         if globals().get("_settings_panel") is not panel or globals().get("_review_route") != "interactive":
             result.value = "Inactive panel. No settings read."
             return
         _review_route = "blocked"
-        settings.disabled = eligibility.disabled = field.disabled = True
+        button.disabled = True
         result.value = "Checking..."
         try:
             if diagnostic_context() != "interactive":
                 raise CaseBlocked(DENIED)
-            if button is settings:
-                summary = bounded_read(settings_summary)
-                result.value = ("Eligible IDs: {AllowedCaseCount} | Refinements: {MaxSearchRefinements} "
-                                "({RefinementType}) | Citations: {CitationBase} | Output: {OutputFolder}").format(**summary)
-            elif not value.isascii() or not value.isdigit():
-                result.value = "Invalid ID. Enter digits only, without spaces."
-            else:
-                result.value = "Eligible" if value in bounded_read(read_allowed_cases) else "Not eligible"
+            summary = bounded_read(settings_summary)
+            result.value = ("Eligible IDs: {AllowedCaseCount} | Refinements: {MaxSearchRefinements} "
+                            "({RefinementType}) | Citations: {CitationBase} | Output: {OutputFolder}").format(**summary)
         except (ReadFailed, CaseCancelled) as error:
             result.value = str(error)
         except (CaseBlocked, KeyboardInterrupt):
             result.value = "Check blocked. Stop and discard the session."
         else:
             _review_route = "interactive"
-            settings.disabled = eligibility.disabled = field.disabled = False
-        finally:
-            del value
+            button.disabled = False
 
     settings.on_click(check)
-    eligibility.on_click(check)
     _settings_panel = panel
     show(panel)
 
@@ -527,12 +532,10 @@ def review_route(section: str) -> str:
     _review_route = "blocked"
     if previous not in (None, "interactive", "settings_pending"):
         raise CaseBlocked("Start a fresh session before continuing.")
-    if "_settings_panel" in globals():
-        _settings_panel.children[1].value = ""
-        if section == "Settings":
-            for control in _settings_panel.children:
-                control.close()
-            _settings_panel.close()
+    if section == "Settings" and "_settings_panel" in globals():
+        for control in _settings_panel.children:
+            control.close()
+        _settings_panel.close()
     if "notebookutils" not in globals():
         if (previous is not None or section != "Readiness" or type(CaseID) is not str or CaseID
                 or type(SmokeMode) is not str or SmokeMode or any(name in globals() for name in (
@@ -548,7 +551,7 @@ def review_route(section: str) -> str:
         raise CaseBlocked(DENIED)
     if mode == "interactive":
         if section == "Readiness":
-            print(case_readiness())
+            print(pilot_check(CaseID))
         else:
             show_settings_panel()
         return "interactive"
@@ -674,15 +677,17 @@ def run_validation():
 
 # MARKDOWN ********************
 
-# ## 7. Readiness only
-# - **Interactive:** Leave both parameters blank. Run 1–6 once without operational services, then repeat this cell as needed. It never reads settings.
-# - **Expected:** The shared definitions loaded and the registration and pipeline services are absent.
+# ## 7. Check readiness or pilot ID eligibility
+# - **Blank `CaseID`:** Check the shared definitions without reading the library. Missing operational services are expected.
+# - **Publicly cleared pilot ID:** Read only `AllowedCaseIDs` and return `Eligible` or `Not eligible`. Leading zeros count. No case is opened.
+# - **Invalid ID:** Correct the text in section 1, rerun the parameter cell and repeat this check. No restart is needed.
+# - **Run all:** In a direct interactive session this is the only automatic check. It never starts registration or processing.
 # - **Job:** A `Readiness` job returns JSON with `SmokeMode=Readiness` and `Status=PASS` as strings. A `Settings` job proceeds to 7A instead.
-# - **Next:** Stop or switch to 7A. Clear outputs. On failure, stop and discard the session.
+# - **Stop** on an unsafe session, failed read or timeout. A failed read is not a negative match. Discard the session before retrying.
 
 # CELL ********************
 
-# Repeat readiness without enabling case validation.
+# Use the top parameter for interactive checks only. A direct pipeline keeps its own route.
 _review_route = review_route("Readiness")
 
 # METADATA ********************
@@ -694,12 +699,10 @@ _review_route = review_route("Readiness")
 
 # MARKDOWN ********************
 
-# ## 7A. Check settings or test eligibility
-# - **Interactive:** After 1–6, run this cell to open the panel. Only a button click reads the library. Repeat either check or switch back to 7.
-# - **Check settings:** Read all four current settings and compare the summary with the approved configuration. No test ID is needed.
-# - **Check eligibility:** Enter a synthetic or publicly cleared test ID, including leading zeros. This checks only `AllowedCaseIDs`, not case existence or access.
-# - **Privacy:** The field masks input and clears on submission. Masking is not secure storage. Never enter a confidential ID or save widget state.
-# - **Job:** `SmokeMode=Settings` returns the summary as JSON with `SmokeMode=Settings` and `Status=PASS`. Jobs do not open the panel or check an ID.
+# ## 7A. Optional settings check
+# - **Interactive:** Run this cell and select **Check settings** to read all four settings. Opening the control does not read the library or check an ID.
+# - **Result:** Compare the summary with the approved configuration. Section 7 does not need these other settings.
+# - **Job:** `SmokeMode=Settings` returns the summary as JSON with `SmokeMode=Settings` and `Status=PASS`. Jobs do not check an ID.
 # - **Numbers:** `AllowedCaseCount` is a positive integer. `MaxSearchRefinements` is an integer from 0 to 2, with `RefinementType=Integer`.
 # - **Folders:** `CitationBase` and `OutputFolder` show `NOT CONFIGURED` for empty strings. `CONFIGURED` confirms syntax only, not access, approval or working links.
 # - **Stop** on a failed, interrupted or timed-out read. The 10-second wait does not cancel a slow read. Discard the session and check for outstanding work before retrying.

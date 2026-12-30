@@ -3,7 +3,7 @@
   "metadata": {
     "type": "Notebook",
     "displayName": "nb_gailur_validate_case",
-    "description": "Check a case and its TANTALIS prefill before preparing evidence or reviewing a report."
+    "description": "Check readiness or pilot ID eligibility without opening a case. Case and TANTALIS prefill validation require separate authorization."
   },
   "config": {
     "version": "2.0",
