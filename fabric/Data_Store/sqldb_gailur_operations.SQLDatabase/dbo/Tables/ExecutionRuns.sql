@@ -53,24 +53,24 @@ CREATE TABLE [dbo].[ExecutionRuns]
     ),
     CONSTRAINT [CK_ExecutionRuns_References] CHECK
     (
-        [ExecutionRunID] LIKE N'[A-Za-z0-9]%' AND [ExecutionRunID] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [ExecutionRunID] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([ExecutionRunID]) = 2 * LEN([ExecutionRunID])
-        AND [PrincipalRef] LIKE N'[A-Za-z0-9]%' AND [PrincipalRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [PrincipalRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([PrincipalRef]) = 2 * LEN([PrincipalRef])
-        AND [ActivityRef] LIKE N'[A-Za-z0-9]%' AND [ActivityRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-        AND [ActivityRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([ActivityRef]) = 2 * LEN([ActivityRef])
+        [ExecutionRunID] LIKE N'[A-Za-z0-9]%' AND [ExecutionRunID] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [ExecutionRunID] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([ExecutionRunID]) = 2 * LEN([ExecutionRunID])
+        AND [PrincipalRef] LIKE N'[A-Za-z0-9]%' AND [PrincipalRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [PrincipalRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([PrincipalRef]) = 2 * LEN([PrincipalRef])
+        AND [ActivityRef] LIKE N'[A-Za-z0-9]%' AND [ActivityRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+        AND [ActivityRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([ActivityRef]) = 2 * LEN([ActivityRef])
         -- A fresh metadata listing is technical tracking, not an approval or a recovery grant.
         AND (([AuthorizationRef] IS NULL AND [Stage] = 'discovery'
               AND [ParentExecutionRunID] IS NULL AND [RetryOfExecutionRunID] IS NULL)
              OR ([AuthorizationRef] IS NOT NULL AND [AuthorizationRef] LIKE N'[A-Za-z0-9]%'
-                 AND [AuthorizationRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-                 AND [AuthorizationRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([AuthorizationRef]) = 2 * LEN([AuthorizationRef])))
+                 AND [AuthorizationRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+                 AND [AuthorizationRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([AuthorizationRef]) = 2 * LEN([AuthorizationRef])))
         AND ([EvidenceCaptureID] IS NULL OR
-             ([EvidenceCaptureID] LIKE N'[A-Za-z0-9]%' AND [EvidenceCaptureID] NOT LIKE N'%[^A-Za-z0-9_-]%'
-              AND [EvidenceCaptureID] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([EvidenceCaptureID]) = 2 * LEN([EvidenceCaptureID])))
+             ([EvidenceCaptureID] LIKE N'[A-Za-z0-9]%' AND [EvidenceCaptureID] NOT LIKE N'%[^-A-Za-z0-9_]%'
+              AND [EvidenceCaptureID] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([EvidenceCaptureID]) = 2 * LEN([EvidenceCaptureID])))
         AND ([ReceiptRef] IS NULL OR
-             ([ReceiptRef] LIKE N'[A-Za-z0-9]%' AND [ReceiptRef] NOT LIKE N'%[^A-Za-z0-9_-]%'
-              AND [ReceiptRef] LIKE N'%[A-Za-z_-]%' AND DATALENGTH([ReceiptRef]) = 2 * LEN([ReceiptRef])))
+             ([ReceiptRef] LIKE N'[A-Za-z0-9]%' AND [ReceiptRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
+              AND [ReceiptRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([ReceiptRef]) = 2 * LEN([ReceiptRef])))
         AND ([ParentExecutionRunID] IS NULL OR DATALENGTH([ParentExecutionRunID]) = 2 * LEN([ParentExecutionRunID]))
         AND ([RetryOfExecutionRunID] IS NULL OR DATALENGTH([RetryOfExecutionRunID]) = 2 * LEN([RetryOfExecutionRunID]))
     ),
