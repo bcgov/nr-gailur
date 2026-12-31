@@ -8,7 +8,11 @@ CREATE PROCEDURE [dbo].[usp_EndExecution]
     @StartedAt DATETIMEOFFSET(6),
     @OutcomeCode NVARCHAR(MAX),
     @ReceiptRef NVARCHAR(MAX),
-    @BaselineCaptureID NVARCHAR(MAX) = NULL
+    @BaselineCaptureID NVARCHAR(MAX) = NULL,
+    @CaseRef UNIQUEIDENTIFIER = NULL,
+    @WorkspaceID UNIQUEIDENTIFIER = NULL,
+    @LakehouseID UNIQUEIDENTIFIER = NULL,
+    @MappingETag NVARCHAR(MAX) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -32,14 +36,35 @@ BEGIN
             THROW 51011, 'Invalid outcome scope.', 1;
 
         BEGIN TRANSACTION;
-        DECLARE @Previous VARCHAR(48), @EndedAt DATETIME2(6), @Stage VARCHAR(48), @Capture NVARCHAR(128);
-        SELECT @Previous = Status, @EndedAt = EndedAt, @Stage = Stage, @Capture = EvidenceCaptureID
+        DECLARE @Previous VARCHAR(48), @EndedAt DATETIME2(6), @Stage VARCHAR(48), @Capture NVARCHAR(128),
+                @Mode VARCHAR(48), @Expiry DATETIME2(6);
+        SELECT @Previous = Status, @EndedAt = EndedAt, @Stage = Stage, @Capture = EvidenceCaptureID, @Mode = Mode
         FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
         WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
           AND ActivityRef = @ActivityRef AND AuthorizationRef IS NOT DISTINCT FROM @AuthorizationRef
           AND StartedAt = @StartedAt;
         IF @Previous IS NULL
             THROW 51012, 'Start not confirmed.', 1;
+
+        -- Revocation blocks success, not a controlled failure or cancellation of the exact start.
+        IF @Stage = 'inventory' AND @Status = 'Succeeded'
+        BEGIN
+            SELECT @Expiry = ExpiresAt
+            FROM dbo.BronzeInventoryApprovals WITH (HOLDLOCK)
+            WHERE PilotSlot = 1 AND RevokedAt IS NULL AND DatabaseName = DB_NAME()
+              AND PrincipalID = CONVERT(UNIQUEIDENTIFIER, SUSER_SID())
+              AND CaseRef = @CaseRef AND WorkspaceID = @WorkspaceID AND LakehouseID = @LakehouseID
+              AND MappingETag = @MappingETag AND DATALENGTH(@MappingETag) = 2 * DATALENGTH(MappingETag)
+              AND LOWER(CONVERT(NVARCHAR(36), AuthorizationRef)) COLLATE Latin1_General_100_BIN2 = @AuthorizationRef
+              AND ApprovedAt <= @StartedAt AND ApprovedAt <= SYSUTCDATETIME()
+              AND CanList = 1 AND CanOpen = 1 AND CanAppend = 1 AND CanReadback = 1;
+            IF @@ROWCOUNT <> 1 OR @Expiry <= SYSUTCDATETIME() OR @Mode <> 'interactive'
+                OR @BaselineCaptureID IS NULL OR @ReceiptRef IS NULL OR DATALENGTH(@ReceiptRef) <> 90
+                OR LEFT(@ReceiptRef, 9) COLLATE Latin1_General_100_BIN2 <> N'readback-'
+                OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(@ReceiptRef, 10, 36)) IS NULL
+                OR @ReceiptRef = @ExecutionRunID
+                THROW 51023, 'Inventory success not authorized.', 1;
+        END;
 
         -- Only the successful Bronze writer resolves a previously unknown inventory capture.
         IF @BaselineCaptureID IS NOT NULL AND
@@ -65,6 +90,8 @@ BEGIN
             IF EXISTS (SELECT 1 FROM dbo.ExecutionLog WITH (HOLDLOCK) WHERE ExecutionRunID = @ExecutionRunID)
                 THROW 51013, 'Unexpected existing error.', 1;
             SET @EndedAt = SYSUTCDATETIME();
+            IF @Expiry IS NOT NULL AND @EndedAt >= @Expiry
+                THROW 51023, 'Inventory approval expired.', 1;
             UPDATE dbo.ExecutionRuns
             SET Status = @Status, OutcomeCode = @OutcomeCode, EndedAt = @EndedAt,
                 FailureCode = CASE WHEN @Status <> 'Succeeded' THEN @OutcomeCode END, ReceiptRef = @ReceiptRef,

@@ -14,7 +14,12 @@ CREATE PROCEDURE [dbo].[usp_StartExecution]
     @SectionID NVARCHAR(MAX) = NULL,
     @ParentExecutionRunID NVARCHAR(MAX) = NULL,
     @RetryOfExecutionRunID NVARCHAR(MAX) = NULL,
-    @BaselineCaptureID NVARCHAR(MAX) = NULL
+    @BaselineCaptureID NVARCHAR(MAX) = NULL,
+    @CaseRef UNIQUEIDENTIFIER = NULL,
+    @WorkspaceID UNIQUEIDENTIFIER = NULL,
+    @LakehouseID UNIQUEIDENTIFIER = NULL,
+    @InventoryAction NVARCHAR(MAX) = NULL,
+    @MappingETag NVARCHAR(MAX) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -31,6 +36,69 @@ BEGIN
             OR DATALENGTH(@ExecutionRunID) <> 2 * LEN(@ExecutionRunID)
             THROW 51001, 'Invalid execution scope.', 1;
 
+        -- The pilot has no caller-selected schema, destination tables or broader processing rights.
+        -- Keep the decision locked until the start commits. Check-only calls never insert a row.
+        IF @ReadOnly = 0 BEGIN TRANSACTION;
+        IF (@ReadOnly = 0 AND @Stage COLLATE Latin1_General_100_BIN2 = N'inventory')
+            OR @InventoryAction IS NOT NULL OR @BaselineCaptureID IS NOT NULL
+        BEGIN
+            IF @Mode COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM N'interactive'
+                OR DATALENGTH(@Mode) <> 22 OR @ActivityRef IS NULL OR LEN(@ActivityRef) = 0
+                OR DATALENGTH(@ActivityRef) <> 2 * LEN(@ActivityRef)
+                OR @WorkspaceID IS NULL OR @LakehouseID IS NULL
+                OR @EvidenceCaptureID IS NOT NULL OR @ReportRunID IS NOT NULL OR @SectionID IS NOT NULL
+                OR @ParentExecutionRunID IS NOT NULL
+                OR (@InventoryAction IS NOT NULL AND (@ReadOnly <> 1 OR @BaselineCaptureID IS NOT NULL
+                    OR DATALENGTH(@InventoryAction) <> 2 * LEN(@InventoryAction)
+                    OR @InventoryAction COLLATE Latin1_General_100_BIN2 NOT IN
+                        (N'mapping', N'resolve', N'list', N'open', N'initialize', N'append', N'readback', N'receipt')))
+                THROW 51021, 'Invalid inventory scope.', 1;
+
+            DECLARE @Decision NVARCHAR(36), @Expiry DATETIME2(6), @Initialize BIT, @ApprovedAt DATETIME2(6),
+                    @ApprovedCase UNIQUEIDENTIFIER, @ApprovedETag NVARCHAR(128);
+            SELECT @Decision = LOWER(CONVERT(NVARCHAR(36), AuthorizationRef)), @Expiry = ExpiresAt,
+                   @Initialize = CanInitialize, @ApprovedAt = ApprovedAt,
+                   @ApprovedCase = CaseRef, @ApprovedETag = MappingETag
+            FROM dbo.BronzeInventoryApprovals WITH (HOLDLOCK)
+            WHERE PilotSlot = 1 AND RevokedAt IS NULL AND DatabaseName = DB_NAME()
+              AND PrincipalID = CONVERT(UNIQUEIDENTIFIER, SUSER_SID())
+              AND WorkspaceID = @WorkspaceID AND LakehouseID = @LakehouseID
+              AND CanList = 1 AND CanOpen = 1 AND CanAppend = 1 AND CanReadback = 1;
+            IF @@ROWCOUNT <> 1 OR @ApprovedAt > SYSUTCDATETIME() OR @Expiry <= SYSUTCDATETIME()
+                OR (@InventoryAction = N'initialize' AND @Initialize <> 1)
+                THROW 51022, 'Inventory authority unavailable.', 1;
+
+            IF @InventoryAction = N'mapping'
+            BEGIN
+                SELECT @ApprovedETag AS MappingETag;
+                RETURN;
+            END;
+            IF @CaseRef IS DISTINCT FROM @ApprovedCase
+                OR @MappingETag COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM @ApprovedETag
+                OR DATALENGTH(@MappingETag) <> DATALENGTH(@ApprovedETag)
+                THROW 51022, 'Inventory authority unavailable.', 1;
+            IF @InventoryAction = N'resolve' AND @AuthorizationRef IS NULL
+            BEGIN
+                SELECT @Decision AS AuthorizationRef, @Expiry AS ExpiresAt, @Initialize AS CanInitialize;
+                RETURN;
+            END;
+            IF @AuthorizationRef COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM @Decision
+                OR DATALENGTH(@AuthorizationRef) <> 72
+                OR (@ReadOnly = 0 AND (@StartedAt < @ApprovedAt OR @StartedAt >= @Expiry))
+                THROW 51022, 'Inventory authority unavailable.', 1;
+            IF @InventoryAction IS NOT NULL
+            BEGIN
+                IF @InventoryAction = N'resolve' OR NOT EXISTS
+                    (SELECT 1 FROM dbo.ExecutionRuns WHERE ExecutionRunID = @ExecutionRunID
+                     AND PrincipalRef = @PrincipalRef AND ActivityRef = @ActivityRef
+                     AND AuthorizationRef = @Decision AND Stage = 'inventory' AND Mode = 'interactive'
+                     AND Status = 'Running' AND StartedAt >= @ApprovedAt AND EvidenceCaptureID IS NULL)
+                    THROW 51008, 'Inventory reservation not confirmed.', 1;
+                SELECT @Decision AS AuthorizationRef, @Expiry AS ExpiresAt, @Initialize AS CanInitialize;
+                RETURN;
+            END;
+        END;
+
         -- A running writer can check one content-addressed baseline without table SELECT rights.
         IF @BaselineCaptureID IS NOT NULL
         BEGIN
@@ -41,7 +109,8 @@ BEGIN
                 OR DATALENGTH(@ActivityRef) <> 2 * LEN(@ActivityRef)
                 OR NOT EXISTS (SELECT 1 FROM dbo.ExecutionRuns
                     WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
-                      AND Stage = 'inventory' AND Status = 'Running' AND EvidenceCaptureID IS NULL
+                      AND Stage = 'inventory' AND Mode = 'interactive' AND Status = 'Running'
+                      AND StartedAt >= @ApprovedAt AND EvidenceCaptureID IS NULL
                       AND AuthorizationRef = @AuthorizationRef AND ActivityRef = @ActivityRef)
                 THROW 51008, 'Inventory reservation not confirmed.', 1;
 
@@ -90,13 +159,14 @@ BEGIN
                 OR @SectionID COLLATE Latin1_General_100_BIN2 NOT IN (N'F', N'I')))
             THROW 51002, 'Invalid start fields.', 1;
 
-        BEGIN TRANSACTION;
         -- Serialize both Delta targets. A lost start or an unresolved failure is not a retry.
         IF @Stage = N'inventory' AND EXISTS
             (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
              WHERE Stage = 'inventory' AND (Status = 'Running'
                  OR (AuthorizationRef = @AuthorizationRef AND Status IN ('Failed', 'Rejected'))))
             THROW 51009, 'Reconcile inventory before starting another attempt.', 1;
+        IF @Stage = N'inventory' AND @Expiry <= SYSUTCDATETIME()
+            THROW 51022, 'Inventory authority unavailable.', 1;
 
         IF EXISTS (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
                    WHERE ExecutionRunID = @ExecutionRunID)
