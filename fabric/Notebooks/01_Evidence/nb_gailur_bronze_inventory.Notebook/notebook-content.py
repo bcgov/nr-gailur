@@ -24,17 +24,16 @@
 # MARKDOWN ********************
 
 # # nb_gailur_bronze_inventory
-# List one case's Bronze originals by default. Only a separately authorized inventory run reads bytes and saves a baseline.
-# - **Manual:** Enter a publicly cleared pilot ID in `CaseID` below, in quotes. Keep leading zeros. Fabric may retain edits and run history. Restore `""` after use.
-# - **Pipeline:** Supply the same text `CaseID` for discovery only. Blank IDs and pipeline inventory writes are rejected.
-# - **Readiness:** Leave `CaseID` blank in an unbound interactive session to check the shared definitions without contacting storage.
-# - **Discovery:** Check `AllowedCaseIDs` and use the executing identity's Fabric permissions. Record the technical attempt in SQL without another prompt or parameter.
-# - **Inventory:** Only an explicit supervised interactive call reads file bytes and writes a Bronze baseline. Run all never invokes either inventory action. Blank `CaseID` never selects all cases.
-# - **Limits:** No source transfer proof, attachment parsing, text extraction, OCR or processing approval. A failed inventory run never falls back to discovery.
+# - **Warning: interactive Run all reads file bytes and writes Bronze inventory and SQL tracking.** Use only an authorized, direct NonProd session.
+# - **One case:** Set `CaseID` to the quoted numeric text below. Keep leading zeros. Select **Run all**. No other commands are needed.
+# - **Every eligible case:** Set `CaseID = "ALL"` exactly. This writes one case at a time in the active `AllowedCaseIDs` order. Never use a wildcard.
+# - **Readiness:** `CaseID = ""` checks definitions only. Blank never selects cases. Restore the empty value after use; Fabric may retain edits and run history.
+# - **Pipeline:** A single text ID lists metadata only, with SQL tracking. Blank or `ALL` is rejected. No pipeline writes to Delta.
+# - **Limits:** This is a provisional inventory. It does not verify source transfer, extract report text, perform OCR, seal evidence or authorize reporting.
 
 # PARAMETERS CELL ********************
 
-# nb_gailur_bronze_inventory | Enter a cleared pilot ID here or let the pipeline supply it.
+# WARNING: Run all writes inventory for a quoted case or "ALL" in interactive mode.
 CaseID = ""
 
 # METADATA ********************
@@ -57,18 +56,12 @@ CaseID = ""
 
 # MARKDOWN ********************
 
-# ## Read Bronze metadata and track the attempt in SQL
-# - **Scope:** List only `Original_Documents` and its subfolders for the approved case in the attached Bronze lakehouse. Templates and shared policies are outside this scan.
-# - **Project setup:** Attach `dlh_gailur_bronze` in this workspace. Keep pilot IDs in the active Variable Library. NotebookUtils supplies a short-lived SQL token for the executing identity. Never enter a credential or endpoint as a parameter.
-# - **SQL target:** Read the current workspace's SQL database metadata with SemPy. Require one exact `sqldb_gailur_operations` item and validate its transactional host and catalog before requesting the SQL token. Stop on missing access, ambiguity or incomplete results.
-# - **Automatic tracking:** Confirm a fresh `ExecutionRuns` start before checking eligibility or listing. Recheck the committed result. A failed or rejected finish also records one controlled error in `ExecutionLog`. Success confirms technical completion only.
-# - **Recovery:** If authentication times out or an acknowledgement is uncertain, stop and reconcile the attempt. Discard the session; never replay a write or switch identity.
-# - **Shortcut check:** After eligibility, use the current identity's NotebookUtils Fabric token to read every page of shortcut metadata for the attached lakehouse. Stop before listing if a page is unavailable or a shortcut intersects the case folder. OneLake still enforces access.
-# - **Stop** if tracking is unavailable, access is denied or a shortcut could redirect the selected tree. Do not request wider permissions or switch identities.
-# - **PDFs:** Keep the reported path, size and available modification time in memory. A `.pdf` name does not prove readable text, scanned pages or a valid document.
-# - **Result:** Display JSON text for manual runs or return it to the pipeline. `Status` is `Unverified`. `Files`, `Subfolders`, `Bytes` and `PdfNames` are integer totals. No file is sent to Document Intelligence.
-# - **Not verified:** A listing cannot establish checksums, embedded attachments or source completeness. It cannot be used as a verified write receipt.
-# - **Later review:** Check text page by page during extraction. If a material page is unreadable or scanned, hold it for approved OCR and review. Never treat it as empty evidence.
+# ## Scope and tracking
+# - **Source:** Use the same-workspace default `dlh_gailur_bronze` and only the selected case's `Original_Documents`. Keep originals frozen and enforce access at storage.
+# - **Identity:** The current Fabric identity must match the SQL identity. Require the operations database, shared checks, NotebookUtils, SemPy, requests, pyodbc and ODBC Driver 18.
+# - **Interactive:** Verify the current list, identity and scope before one SQL inventory start per case. No separate discovery attempt. Never list the parent cases folder.
+# - **Pipeline:** The discovery summary is `Unverified`. `Files`, `Subfolders`, `Bytes` and `PdfNames` are integer totals. Checksums, attachments and completeness are not verified.
+# - **Stop:** Never follow a shortcut or switch identities. An unreadable or unexamined document is not empty evidence.
 
 
 # CELL ********************
@@ -252,12 +245,11 @@ def discover_originals(case_id, context, utils, tracker):
 
 # MARKDOWN ********************
 
-# ## Separate inventory operation: confirm the two table definitions
-# - **DocumentInventory:** One retained original or part per case, capture and occurrence. Preserve exact paths, versions, checksums and reader metadata.
-# - **AttachmentHierarchy:** One link per child in the same capture. Keep the immediate parent, original root, native attachment ID and depth.
-# - **Storage:** Require the existing managed Delta pair in the attached `dlh_gailur_bronze`. Spark resolves the logical names to `Tables/dbo/documentinventory` and `Tables/dbo/attachmenthierarchy` exactly.
-# - **Types:** Keep identifiers as text and timestamps as UTC instants. Only the original filename, source modification time and two document dates can be null.
-# - **Stop** if either table is absent, a definition differs or a location is uncertain. This pilot never creates, replaces or repairs a table.
+# ## Read version history and capture membership
+# - **Storage:** Require the existing managed Delta tables `dbo.DocumentInventory`, `dbo.AttachmentHierarchy` and `dbo.InventoryCaptureMembership`. No table creation or automatic repair.
+# - **Versions:** Store only new or changed filings and immediate links. Distinct paths remain separate even with identical bytes. Keep old versions and reuse earlier versions on reversal.
+# - **Membership:** Each changed snapshot links to its predecessor and identifies every observed member, including its exact version and link. A header preserves an empty snapshot. Missing paths leave history intact.
+# - **Readback:** Independently read all three tables, check the membership and reconstruct the exact typed document and attachment sets. Follow the same membership for downstream reads; never filter physical version rows by the latest capture alone.
 
 # CELL ********************
 
@@ -298,7 +290,10 @@ def inventory_rows(session, delta, name, schema, row_type, capture, expected_cou
     """Rebuild typed records from independent Delta reads, not the submitted write frames."""
     frame = inventory_table(session, delta, name, schema)
     case_id, capture_id = capture
-    selected = frame.where((frame["CaseID"] == case_id) & (frame["EvidenceCaptureID"] == capture_id))
+    predicate = frame["CaseID"] == case_id
+    if capture_id is not None:
+        predicate = predicate & (frame["EvidenceCaptureID"] == capture_id)
+    selected = frame.where(predicate)
     rows = []
     for stored in selected.limit(expected_count + 1).collect():
         values = stored.asDict()
@@ -320,6 +315,237 @@ def inventory_targets(context, schema_name):
     return tuple(".".join(f"`{part}`" for part in (*names, table))
                  for table in ("DocumentInventory", "AttachmentHierarchy"))
 
+
+# The header links to the previous snapshot, even when the current selection has no files.
+@dataclass(frozen=True, kw_only=True, repr=False)
+class InventoryCaptureMembership:
+    """One header or one scoped pointer per filing. No original payloads or file paths."""
+    CaseID: str
+    EvidenceCaptureID: str
+    OccurrenceID: str
+    PreviousCaptureID: str | None
+    DocumentCaptureID: str | None
+    EdgeCaptureID: str | None
+    CoverageGaps: str | None
+
+
+_TABLES = (DocumentInventory, AttachmentHierarchy, InventoryCaptureMembership)
+_LOCATIONS = ("Tables/dbo/documentinventory", "Tables/dbo/attachmenthierarchy",
+              "Tables/dbo/inventorycapturemembership")
+_HISTORY_LIMIT = 100000
+
+
+# Never change the legacy two-table binding used by the separate private reconciliation adapter.
+def history_targets(context):
+    """Resolve the existing logical pair and the separately provisioned membership table."""
+    names = inventory_targets(context, "dbo")
+    return (*names, names[0].rsplit(".", 1)[0] + ".`InventoryCaptureMembership`")
+
+
+# The actual OneLake location must be exact even when Spark catalog names ignore case.
+def checked_table(session, name, kind, location, check):
+    """Check each managed table independently; missing or drifted tables are never created."""
+    from delta.tables import DeltaTable
+    check("readback")
+    if (session.conf.get("spark.databricks.delta.schema.autoMerge.enabled", "false") != "false"
+            or session.catalog.tableExists(name) is not True):
+        raise ValueError("Missing or unsafe inventory installation.")
+    session.catalog.refreshTable(name)
+    detail, = DeltaTable.forName(session, name).detail().select("location").limit(2).collect()
+    check_entry_path(notebookutils, detail["location"], location)
+    schema = inventory_schema(kind)
+    inventory_table(session, DeltaTable, name, schema)
+    return schema
+
+
+# Materialize a bounded case history, never use a partial collect or an unfiltered table scan.
+def read_history(session, targets, case_id, check):
+    """Read independently from each Delta table and reject over-budget or duplicate keys."""
+    from delta.tables import DeltaTable
+    result = []
+    for name, kind, location in zip(targets, _TABLES, _LOCATIONS, strict=True):
+        schema = checked_table(session, name, kind, location, check)
+        rows = inventory_rows(session, DeltaTable, name, schema, kind, (case_id, None), _HISTORY_LIMIT)
+        if len(rows) > _HISTORY_LIMIT:
+            raise ValueError("Case history exceeds the safe readback limit.")
+        indexed = {}
+        for row in rows:
+            key = (row.EvidenceCaptureID, row.ChildOccurrenceID if kind is AttachmentHierarchy else row.OccurrenceID)
+            if (row.CaseID != case_id or key in indexed or not all(key)
+                    or (kind is DocumentInventory and type(row.SizeBytes) is not int)
+                    or (kind is AttachmentHierarchy and type(row.Depth) is not int)):
+                raise ValueError("Invalid inventory key or type.")
+            indexed[key] = row
+        result.append(indexed)
+    return tuple(result)
+
+
+# Use the contract's field order for both measured values and independently read versions.
+def version_value(kind, row):
+    """Compare all fields except origin capture and receipt metadata."""
+    values = row if type(row) is dict else vars(row)
+    return tuple(values[field.name] for field in fields(kind)
+                 if field.name not in ("EvidenceCaptureID", "CapturedAt", "CutoffAt", "IntakeReference"))
+
+
+# A storage version is independent of the scan that first recorded it.
+def document_value(row):
+    """Return immutable document fields in schema order."""
+    return version_value(DocumentInventory, row)
+
+
+# An unchanged relationship can be reused even when the bytes of a child or parent change.
+def edge_value(row):
+    """Return immutable link fields in schema order."""
+    return version_value(AttachmentHierarchy, row)
+
+
+# Link the ordered history, not the attempt ID, so reversal is a new event and replay is stable.
+def snapshot_id(context, case_id, previous, documents, edges, gaps):
+    """Fingerprint an ordered typed observation, including unresolved coverage and empty snapshots."""
+    members = [(key, document_value(documents[key]), edge_value(edges[key]) if key in edges else None,
+                gaps.get(key)) for key in sorted(documents)]
+    return bronze_reference("bronze", "membership-v1", context["currentWorkspaceId"], context["defaultLakehouseId"],
+                            case_id, previous or "", json.dumps(members, default=str, separators=(",", ":")))
+
+
+# Resolve both projections under one capture without copying the physical version rows.
+def materialize_capture(history, case_id, capture, stamp, receipt):
+    """Validate exact root and parent relationships, then project capture-local versions and edges."""
+    docs, links, members = history
+    documents, edges, gaps = {}, {}, {}
+    for (cid, key), member in members.items():
+        if cid != capture or key == "header":
+            continue
+        if member.PreviousCaptureID is not None:
+            raise ValueError("Invalid membership pointer.")
+        row = docs[member.DocumentCaptureID, key]
+        documents[key] = replace(row, EvidenceCaptureID=cid, CapturedAt=stamp, CutoffAt=stamp, IntakeReference=receipt)
+        if member.EdgeCaptureID is not None:
+            edges[key] = replace(links[member.EdgeCaptureID, key], EvidenceCaptureID=cid)
+        if member.CoverageGaps is not None:
+            gaps[key] = member.CoverageGaps
+    locations = set()
+    for key, row in documents.items():
+        edge = edges.get(key)
+        if edge is None:
+            if (row.ArtifactType != "file" or key != bronze_reference("filing", case_id, row.OriginalRelativePath)
+                    or row.OriginalFileName != row.OriginalRelativePath.rsplit("/", 1)[-1]):
+                raise ValueError("Missing root or child link.")
+            continue
+        parent = documents[edge.ParentOccurrenceID]
+        outer = edges.get(edge.ParentOccurrenceID)
+        location = (edge.ParentOccurrenceID, edge.AttachmentID)
+        if (location in locations or not edge.AttachmentID or row.ArtifactType != "attachment"
+                or row.OriginalRelativePath != parent.OriginalRelativePath
+                or key != bronze_reference("part", *location)
+                or edge.Depth != (outer.Depth + 1 if outer else 1)
+                or edge.RootOccurrenceID != (outer.RootOccurrenceID if outer else parent.OccurrenceID)):
+            raise ValueError("Invalid attachment lineage.")
+        locations.add(location)
+    return documents, edges, gaps
+
+
+# Only a complete single chain backed by committed SQL receipts can drive incremental comparison.
+def current_capture(history, context, case_id, tracker):
+    """Fail closed on orphan versions, missing membership, forks or mismatched historical content."""
+    docs, edges, members = history
+    if (len({document_value(d) for d in docs.values()}) != len(docs)
+            or len({edge_value(e) for e in edges.values()}) != len(edges)):
+        raise ValueError("Duplicate physical version.")
+    successors = {}
+    for (cid, key), row in members.items():
+        if key == "header":
+            if (row.PreviousCaptureID in successors or row.DocumentCaptureID is not None
+                    or row.EdgeCaptureID is not None or row.CoverageGaps is not None):
+                raise ValueError("Ambiguous inventory chain.")
+            successors[row.PreviousCaptureID] = cid
+    seen, used_docs, used_edges = set(), set(), set()
+    current, view, last_stamp = None, ({}, {}, {}), None
+    while current in successors:
+        previous, current = current, successors[current]
+        if current in seen:
+            raise ValueError("Cyclic inventory history.")
+        seen.add(current)
+        stamp, receipt = tracker.baseline_state(current)
+        if (receipt != bronze_reference("readback", current, stamp.isoformat())
+                or (last_stamp is not None and stamp <= last_stamp)):
+            raise ValueError("Missing committed inventory receipt.")
+        last_stamp = stamp
+        for (cid, key), member in members.items():
+            if cid != current or key == "header":
+                continue
+            if member.DocumentCaptureID not in seen or (member.EdgeCaptureID and member.EdgeCaptureID not in seen):
+                raise ValueError("Forward inventory pointer.")
+            doc_key = (member.DocumentCaptureID, key)
+            if doc_key not in used_docs:
+                row = docs[doc_key]
+                if doc_key[0] != current or (row.CapturedAt, row.CutoffAt, row.IntakeReference) != (stamp, stamp, receipt):
+                    raise ValueError("Wrong version origin.")
+                used_docs.add(doc_key)
+            if member.EdgeCaptureID is not None:
+                edge_key = (member.EdgeCaptureID, key)
+                if edge_key not in used_edges and edge_key[0] != current:
+                    raise ValueError("Wrong edge origin.")
+                used_edges.add(edge_key)
+        view = materialize_capture(history, case_id, current, stamp, receipt)
+        if snapshot_id(context, case_id, previous, *view) != current:
+            raise ValueError("Stored capture differs from its measured identity.")
+    if set(docs) != used_docs or set(edges) != used_edges or {cid for cid, _ in members} != seen or len(seen) != len(successors):
+        raise ValueError("Unlinked or incomplete inventory history.")
+    return current, view
+
+
+# Store a version once. Membership, not the physical origin capture, defines each new snapshot.
+def additions(history, case_id, capture, previous, documents, edges, gaps):
+    """Select only unseen typed versions and edges; always record the complete new membership last."""
+    docs, links, _ = history
+    old_docs = {document_value(row): cid for (cid, _), row in docs.items()}
+    old_links = {edge_value(row): cid for (cid, _), row in links.items()}
+    new_docs, new_links = {}, {}
+    common = dict(CaseID=case_id, EvidenceCaptureID=capture)
+    members = {(capture, "header"): InventoryCaptureMembership(
+        **common, OccurrenceID="header", PreviousCaptureID=previous, DocumentCaptureID=None,
+        EdgeCaptureID=None, CoverageGaps=None)}
+    for key, doc in documents.items():
+        doc_origin = old_docs.get(document_value(doc))
+        if doc_origin is None:
+            doc_origin = capture
+            new_docs[capture, key] = doc
+        edge_origin = None
+        if key in edges:
+            edge_origin = old_links.get(edge_value(edges[key]))
+            if edge_origin is None:
+                edge_origin = capture
+                new_links[capture, key] = edges[key]
+        members[capture, key] = InventoryCaptureMembership(
+            **common, OccurrenceID=key, PreviousCaptureID=None, DocumentCaptureID=doc_origin,
+            EdgeCaptureID=edge_origin, CoverageGaps=gaps.get(key))
+    return new_docs, new_links, members
+
+
+# Re-read the full bounded physical history, then compare both reconstructed typed sets by key.
+def persist_capture(session, targets, history, changes, key, stamp, receipt, view, check):
+    """Append versions then edges then membership, or perform only independent readback on replay."""
+    case_id, capture = key
+    for name, kind, location, delta in zip(targets, _TABLES, _LOCATIONS, changes, strict=True):
+        if not delta:
+            continue
+        schema = checked_table(session, name, kind, location, check)
+        rows = [tuple(getattr(row, column) for column in schema.names) for row in delta.values()]
+        frame = session.createDataFrame(rows, schema, verifySchema=True)
+        check("append")
+        frame.write.mode("append").insertInto(name, overwrite=False)
+    stored = read_history(session, targets, case_id, check)
+    for actual, old, added in zip(stored, history, changes, strict=True):
+        if actual != old | added:
+            raise ValueError("Independent history readback mismatch.")
+    documents, edges, gaps = materialize_capture(stored, case_id, capture, stamp, receipt)
+    verify_inventory_pair(tuple(view[0].values()), tuple(view[1].values()),
+                          tuple(documents.values()), tuple(edges.values()))
+    if gaps != view[2]:
+        raise ValueError("Coverage readback mismatch.")
+
 # METADATA ********************
 
 # META {
@@ -329,19 +555,487 @@ def inventory_targets(context, schema_name):
 
 # MARKDOWN ********************
 
-# ## Save a Bronze-only baseline
-# - **One case:** Load the definitions through this section in an authorized NonProd interactive session. Call `run_supervised_inventory()` in a temporary cell. It uses the top text `CaseID` and rejects a blank value.
-# - **All eligible cases:** Explicitly call `run_all_eligible_inventory()` instead. It takes no inputs, ignores `CaseID` and processes only the validated active `AllowedCaseIDs` in order. Never save either call in the notebook.
-# - **Before starting:** Confirm the intended workspace, current direct identity, stable originals and existing OneLake and Delta permissions. Eligibility limits the selection; it does not grant access.
-# - **Tracking:** Confirm SQL start before listing originals. Commit a new capture as pending before append. An unchanged replay verifies both projections and the prior receipt without reserving a write.
-# - **Scope:** Recheck eligibility before listing, opening and writing. Read only frozen originals under `Files/Cases/<CaseID>/Original_Documents`. Require a stable mount modification time at or before cutoff and agreement with any listing time. Store SHA-256 and metadata, never file bodies.
-# - **Save:** Append a new snapshot to `DocumentInventory` for changed paths, versions or removals. Keep older captures. A fully empty snapshot has a SQL receipt and no file rows.
-# - **Attachments:** No parts are examined. Check `AttachmentHierarchy` for the same capture but never infer links, copy prior edges or interpret an empty set as proof of no attachments.
-# - **Failure:** Continue only for a known local file change before writing, after SQL confirms the failed attempt, no pending capture and one error. Stop on any uncertainty. A failed pending capture holds further writes for reconciliation.
-# - **Result:** One case returns JSON text with `Status` (Saved or Unchanged), integer `Files`, `Bytes`, `DuplicateFiles` and explicit transfer and attachment limits. `Sealed` is always false.
-# - **Summary:** The batch prints one final `Total`, `Saved`, `Unchanged`, `Failed`, `NeedsReconciliation` and `NotAttempted` count set. An incomplete batch raises an error after reporting. Failure positions start at one in the original selection.
-# - **Identify:** For the latest batch only, `locate_inventory_failure(position)` returns the current one-based position in the authorized settings view. Confirm the exact case privately before another batch replaces the index. Never use an old position or display the ID in output.
-# - **Rerun:** After correcting a confirmed no-write failure, enter the checked text `CaseID`, run the parameter cell and explicitly call `run_supervised_inventory()`. Never retry an uncertain write. Clear edits and discard the session afterwards.
+# ## Inspect embedded and nested parts
+# - **Email:** Inspect MIME attachments and nested messages using their original decoded bytes. Retain native part IDs, immediate parents, outer root, depth and each part's own name when known.
+# - **Word and Excel:** Follow internal package and object relationships in DOCX and XLSX. Keep each referenced member separately, even when two references point to the same bytes. Never follow external links or run macros.
+# - **Limits:** Stream SHA-256 for every original. Inspect at most 8 MiB per original, 4 MiB per part and 16 MiB of parts per root, up to four levels and 128 parts. Keep only metadata and controlled gaps.
+# - **Office limits:** At most 1,024 ZIP members, 2,048 relationships and 16 MiB inflated per package. Unmatched embedded members are partial observations. Invalid or missing relationships are gaps.
+# - **Coverage:** PDF, OLE and Outlook MSG interiors are not examined. Retain the measured container and report incomplete coverage. An unreadable, unsupported or oversized item is never proof of zero attachments.
+
+# CELL ********************
+
+import posixpath
+from xml.etree import ElementTree as ET
+import re
+from base64 import b64decode
+from binascii import Error as Base64Error
+from dataclasses import dataclass
+from email import policy
+from email.errors import MessageError
+from email.message import EmailMessage
+from email.parser import BytesParser
+from hashlib import sha256
+from io import BytesIO
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zlib import error as ZlibError
+
+MAX_ROOT = 8 * 1024 * 1024
+MAX_PART = 4 * 1024 * 1024
+MAX_TOTAL = 16 * 1024 * 1024
+MAX_DEPTH = 4
+MAX_PARTS = 128
+MAX_ENTITIES = 256
+MAX_MEMBERS = 1024
+MAX_XML = 512 * 1024
+MAX_RELATIONS = 2048
+OLE = bytes.fromhex("D0CF11E0A1B11AE1")
+REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+OFFICE_NS = ("http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
+             "http://purl.oclc.org/ooxml/officeDocument/relationships/")
+
+
+class _Limit(Exception):
+    """Stop before allocating more decoded content or parser objects."""
+
+
+# Bound structured header parsing separately from the encoded message size.
+class _BoundedPolicy(policy.EmailPolicy):
+    # The parser calls this before interpreting parameters such as the multipart boundary.
+    def header_source_parse(self, sourcelines):
+        """Reject an oversized folded header without reporting its value."""
+        if sum(map(len, sourcelines)) > 16_384:
+            raise _Limit("HEADER_LIMIT")
+        return super().header_source_parse(sourcelines)
+
+
+# Preserve native folding and line endings; reserializing a parsed child can change its digest.
+def _mime_body(raw):
+    """Split the original entity at the first empty line, without normalizing its body."""
+    separator = re.search(rb"\r\n\r\n|\n\n", raw)
+    if separator is None:
+        raise ValueError("Missing MIME header boundary.")
+    return raw[separator.end():]
+
+
+# Match only complete delimiter lines and remove the newline that belongs to the next delimiter.
+def _mime_children(item, raw):
+    """Pair parsed children with source slices or reject an ambiguous multipart envelope."""
+    boundary = item.get_boundary()
+    if not boundary or "\r" in boundary or "\n" in boundary:
+        raise ValueError("Missing MIME boundary.")
+    body = _mime_body(raw)
+    delimiter = rb"(?m)^--" + re.escape(boundary.encode("ascii")) + rb"(--)?[ \t]*(?:\r?\n|\Z)"
+    marks = list(re.finditer(delimiter, body))
+    children = list(item.iter_parts())
+    if len(marks) != len(children) + 1 or not marks[-1][1] or any(m[1] for m in marks[:-1]):
+        raise ValueError("Inconsistent MIME boundaries.")
+    for index, child in enumerate(children):
+        part = body[marks[index].end():marks[index + 1].start()]
+        yield index + 1, child, part.removesuffix(b"\n").removesuffix(b"\r")
+
+
+# Inspect headers and native boundaries only. The text reader's _mail also decodes message bodies.
+def _mime_parts(data, hold):
+    """Yield native section ID, nullable name, declared type and exact decoded attachment bytes."""
+    remaining = MAX_ENTITIES
+
+    # The standard parser eagerly descends into message/rfc822, even before the first yield.
+    def entity(*, policy):
+        """Bound the parser tree, including bodies and anonymous multipart wrappers."""
+        nonlocal remaining
+        if remaining == 0:
+            raise _Limit("ENTITY_LIMIT")
+        remaining -= 1
+        return EmailMessage(policy=policy)
+
+    if data.count(b"\n") + data.count(b"\r") > 300_000:
+        raise _Limit("LINE_LIMIT")
+    _mime_body(data)
+    message = BytesParser(policy=_BoundedPolicy(message_factory=entity)).parsebytes(data)
+    if not message.keys():
+        raise ValueError("Missing message headers.")
+    pending = [(message, "", data, True)]
+    while pending:
+        item, path, raw, body_candidate = pending.pop()
+        item.policy = policy.strict
+        for field in ("Content-Type", "Content-Disposition", "Content-Transfer-Encoding"):
+            values = item.get_all(field, ())
+            if len(values) > 1 or any(header.defects for header in values):
+                raise ValueError("Ambiguous MIME header.")
+        if item.defects:
+            raise MessageError("Malformed MIME entity.")
+        kind = item.get_content_type()
+        name = item.get_filename() or None
+        encoding = item.get("Content-Transfer-Encoding", "7bit").lower()
+        if kind in ("multipart/encrypted", "application/pkcs7-mime", "application/x-pkcs7-mime",
+                    "application/pgp-encrypted"):
+            hold("ENCRYPTED")
+            if not path or item.is_multipart():
+                continue
+        if item.get_content_maintype() == "multipart":
+            if item.is_attachment() or name or encoding not in ("7bit", "8bit", "binary"):
+                hold("UNRESOLVED_MULTIPART")
+                continue
+            if path and path.count(".") >= 15:
+                raise _Limit("MULTIPART_LIMIT")
+            children = list(_mime_children(item, raw))
+            for number, child, source in reversed(children):
+                may_be_body = body_candidate and (number == 1 or kind == "multipart/alternative")
+                pending.append((child, f"{path}.{number}" if path else str(number), source, may_be_body))
+            continue
+        if encoding not in ("7bit", "8bit", "binary", "base64", "quoted-printable"):
+            hold("UNRESOLVED_ENCODING")
+            continue
+        is_body = not item.is_attachment() and name is None and kind in ("text/plain", "text/html")
+        if is_body and (not body_candidate or item.get_content_disposition() not in (None, "inline")):
+            hold("UNRESOLVED_PART")
+            continue
+        if not is_body and (not path or (item.is_multipart() and kind != "message/rfc822")):
+            hold("UNRESOLVED_PART")
+            continue
+        # A parsed message payload is a list, not the original octets. Never serialize it.
+        if is_body and encoding not in ("base64", "quoted-printable"):
+            continue
+        body = _mime_body(raw)
+        if encoding == "base64":
+            encoded = body.translate(None, b" \t\r\n")
+            if is_body:
+                if len(encoded) % 4 or not re.fullmatch(rb"[a-zA-Z0-9+/]*={0,2}", encoded):
+                    hold("PARSE_FAILED")
+                continue
+            try:
+                payload = b64decode(encoded, validate=True)
+            except Base64Error:
+                hold("PARSE_FAILED")
+                continue
+        elif encoding == "quoted-printable":
+            if kind == "message/rfc822" or re.search(rb"=(?![a-fA-F0-9]{2}|\r?\n)", body):
+                hold("UNRESOLVED_ENCODING")
+                continue
+            if is_body:
+                continue
+            payload = item.get_payload(decode=True)
+        else:
+            payload = body
+        yield path, name, kind, payload
+
+
+# Only accept ordinary UTF-8 metadata, with no DTD, entity declaration or external resolution.
+def _xml(data):
+    """Parse bounded package metadata, never the embedded document body."""
+    if data.count(b"<") > 100_000:
+        raise _Limit("XML_NODE_LIMIT")
+    if b"\0" in data or b"<!" in data:
+        raise ValueError("Unsupported package metadata.")
+    return ET.fromstring(data.decode("utf-8-sig"))
+
+
+# Resolve only within the in-memory ZIP namespace; relative worksheet targets legitimately use '..'.
+def _target(source, target):
+    """Reject external, encoded, ambiguous or escaping references before any member lookup."""
+    if (not target or not target.isprintable() or target != target.strip()
+            or any(c in target for c in "\\:%?#") or "//" in target or target.endswith("/")):
+        raise ValueError("Unsupported package target.")
+    base = "" if target.startswith("/") else posixpath.dirname(source)
+    path = posixpath.normpath(posixpath.join(base, target.lstrip("/")))
+    if path in ("", ".", "..") or path.startswith("../"):
+        raise ValueError("Escaping package target.")
+    return path
+
+
+# Walk the package graph from its root, not just the conventional embeddings folder.
+def _relationships(entries, read, main, hold):
+    """Yield one record per distinct internal package or OLE relationship."""
+    if "_rels/.rels" not in entries:
+        hold("PACKAGE_COVERAGE_PARTIAL")
+        return
+    pending, seen, examined = [""], set(), set()
+    main_targets = []
+    left = MAX_RELATIONS
+    while pending:
+        source = pending.pop()
+        if source in seen:
+            continue
+        seen.add(source)
+        folder, name = posixpath.split(source)
+        rels = posixpath.join(folder, "_rels", name + ".rels")
+        referenced = set()
+        if source == main or (source.startswith("xl/worksheets/") and source.endswith(".xml")):
+            document = _xml(read(entries[source][1], MAX_PART))
+            if document.tag.rpartition("}")[2] != (main.split("/")[1][:-4] if source == main else "worksheet"):
+                hold("PACKAGE_COVERAGE_PARTIAL")
+            for node in document.iter():
+                if node.tag.rpartition("}")[2].lower() == "oleobject":
+                    ids = [v for k, v in node.attrib.items() if k.endswith("}id")]
+                    if len(ids) != 1:
+                        hold("INVALID_RELATIONSHIP")
+                    referenced.update(ids)
+        if rels not in entries:
+            if referenced:
+                hold("MISSING_PACKAGE_RELATIONSHIP")
+            continue
+        examined.add(rels)
+        ordinal, entry = entries[rels]
+        tree = _xml(read(entry, MAX_XML))
+        if tree.tag != f"{{{REL_NS}}}Relationships":
+            raise ValueError("Invalid relationship root.")
+        ids = set()
+        for link in tree:
+            left -= 1
+            if left < 0:
+                raise _Limit("RELATIONSHIP_LIMIT")
+            key, kind = link.get("Id", ""), link.get("Type", "")
+            if (link.tag != f"{{{REL_NS}}}Relationship" or not re.fullmatch(r"[\w.-]{1,128}", key)
+                    or key in ids or not kind):
+                hold("INVALID_RELATIONSHIP")
+                continue
+            ids.add(key)
+            if link.get("TargetMode", "Internal") != "Internal":
+                hold("EXTERNAL_REFERENCE")
+                continue
+            try:
+                target = _target(source, link.get("Target", ""))
+            except ValueError:
+                hold("INVALID_RELATIONSHIP")
+                continue
+            if target not in entries:
+                hold("MISSING_PACKAGE_PART")
+                continue
+            role = kind.rpartition("/")[2]
+            if not source and kind in (OFFICE_NS[0] + "officeDocument", OFFICE_NS[1] + "officeDocument"):
+                main_targets.append(target)
+            if role in ("package", "oleObject"):
+                if kind not in (OFFICE_NS[0] + role, OFFICE_NS[1] + role):
+                    hold("UNKNOWN_RELATIONSHIP")
+                    continue
+                referenced.discard(key)
+                yield f"rel:{ordinal}:{key}", target, role
+            else:
+                if role in ("control", "activeXControlBinary", "vbaProject", "aFChunk", "embeddedObject"):
+                    hold("UNEXAMINED_ACTIVE_OR_EMBEDDED_PART")
+                if "/embeddings/" in target.lower():
+                    hold("UNKNOWN_RELATIONSHIP")
+                pending.append(target)
+        if referenced:
+            hold("MISSING_PACKAGE_RELATIONSHIP")
+    if main_targets != [main] or any(name.endswith(".rels") and name not in examined for name in entries):
+        hold("PACKAGE_COVERAGE_PARTIAL")
+
+
+# A package member name is not an original filename. Use it only as a type hint.
+def _member_type(path, payload, role):
+    """Identify the next bounded reader without opening a filesystem path."""
+    suffix = path.rpartition(".")[2].lower()
+    if suffix == "msg":
+        return "msg"
+    if role == "oleObject" or payload.startswith(OLE):
+        return "ole"
+    if suffix in ("docx", "xlsx", "eml", "msg", "pdf", "txt"):
+        return suffix
+    return "bin"
+
+
+# Only inspect package members in memory; never execute macros or open external targets.
+def _office_parts(data, fmt, hold):
+    """Read internal relationships and retain unmatched physical embeddings with a coverage gap."""
+    if data.startswith(OLE):
+        hold("ENCRYPTED_OR_LEGACY")
+        return
+    if data.count(b"PK\x01\x02") > MAX_MEMBERS:
+        raise _Limit("MEMBER_LIMIT")
+    prefix, main = ("word", "document.xml") if fmt == "docx" else ("xl", "workbook.xml")
+    with ZipFile(BytesIO(data)) as archive:
+        entries = archive.infolist()
+        if len(entries) > MAX_MEMBERS:
+            raise _Limit("MEMBER_LIMIT")
+        if any(entry.flag_bits & 1 for entry in entries):
+            hold("ENCRYPTED")
+            return
+        main = f"{prefix}/{main}"
+        index = {entry.filename: (n, entry) for n, entry in enumerate(entries, 1)}
+        if (len({name.casefold() for name in index}) != len(entries)
+                or any(entry.orig_filename != entry.filename or entry.filename.startswith("/")
+                       or "\\" in entry.filename or any(p in ("", ".", "..") for p in entry.filename.rstrip("/").split("/"))
+                       for entry in entries)):
+            hold("AMBIGUOUS_PACKAGE_MEMBERS")
+            return
+        if not {"[Content_Types].xml", main}.issubset(index):
+            raise BadZipFile("Missing package structure.")
+        remaining = MAX_TOTAL
+
+        # Include relationship XML and repeated reads of the same member in the inflation budget.
+        def read(entry, limit):
+            """Check the central directory before reading and the actual length afterwards."""
+            nonlocal remaining
+            if entry.file_size > limit or entry.file_size > remaining:
+                raise _Limit("PART_SIZE_LIMIT" if entry.file_size > limit else "TOTAL_SIZE_LIMIT")
+            if entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+                raise _Limit("UNSUPPORTED_COMPRESSION")
+            with archive.open(entry) as member:
+                payload = member.read(limit + 1)
+            if len(payload) != entry.file_size:
+                raise BadZipFile("Inconsistent package member.")
+            remaining -= len(payload)
+            return payload
+
+        types = _xml(read(index["[Content_Types].xml"][1], MAX_XML))
+        if types.tag != "{http://schemas.openxmlformats.org/package/2006/content-types}Types":
+            hold("PACKAGE_COVERAGE_PARTIAL")
+        else:
+            expected = "wordprocessingml.document" if fmt == "docx" else "spreadsheetml.sheet"
+            content_type = f"application/vnd.openxmlformats-officedocument.{expected}.main+xml"
+            if [t.get("ContentType") for t in types if t.get("PartName") == "/" + main] != [content_type]:
+                hold("PACKAGE_COVERAGE_PARTIAL")
+            if any("macroenabled" in t.get("ContentType", "").lower() for t in types):
+                hold("UNEXAMINED_ACTIVE_OR_EMBEDDED_PART")
+        claimed = set()
+        for part, target, role in _relationships(index, read, main, hold):
+            number, entry = index[target]
+            payload = read(entry, MAX_PART)
+            claimed.add(number)
+            yield part, None, _member_type(target, payload, role), payload
+        for number, entry in enumerate(entries, 1):
+            if number in claimed or entry.is_dir():
+                continue
+            if "/embeddings/" in entry.filename.lower():
+                hold("PACKAGE_COVERAGE_PARTIAL")
+                payload = read(entry, MAX_PART)
+                yield f"zip:{number}", None, _member_type(entry.filename, payload, None), payload
+            elif entry.filename.lower().endswith(".bin"):
+                hold("UNEXAMINED_BINARY_PART")
+
+
+# Format hints select a bounded inspection, never a positive native text-reading result.
+def _format(name, kind, payload):
+    """Prefer explicit message types and recognizable container signatures over a suffix."""
+    suffix = name.rpartition(".")[2].lower() if name and "." in name else ""
+    if kind == "message/rfc822":
+        return "eml"
+    if kind in ("application/vnd.ms-outlook", "msg") or suffix == "msg":
+        return "msg"
+    if payload.startswith(b"%PDF-"):
+        return "pdf"
+    if payload.startswith(OLE):
+        return "ole"
+    if kind == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        return "docx"
+    if kind == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+        return "xlsx"
+    if suffix in ("pdf", "eml", "docx", "xlsx") or (suffix == "txt" and kind == "application/octet-stream"):
+        return suffix
+    if kind == "text/plain" and suffix not in ("", "txt"):
+        return "unknown"
+    return {"text/plain": "txt", "application/pdf": "pdf"}.get(kind, kind)
+
+
+# Retain only measured metadata while the complete case capture is being identified.
+@dataclass(frozen=True, repr=False)
+class _Observation:
+    occurrence_id: str
+    relative: str
+    name: str | None
+    fmt: str
+    size: int
+    modified: datetime | None
+    digest: str
+    parent: str | None = None
+    part: str | None = None
+    root: str | None = None
+    depth: int = 0
+
+
+# A stable parent and native part ID identify the occurrence independently of the case snapshot.
+def _child(parent, part, name, fmt, payload):
+    """Retain the exact outer path and the part's own nullable name, bytes and immediate parent."""
+    return _Observation(bronze_reference("part", parent.occurrence_id, part), parent.relative, name, fmt,
+                        len(payload), None, sha256(payload).hexdigest(), parent.occurrence_id, part,
+                        parent.root or parent.occurrence_id, parent.depth + 1)
+
+
+# Project observations before the final capture exists; never invent an intake or review date.
+def discover_attachments(root, data):
+    """Return measured filings and controlled gaps, not a completeness or processing decision."""
+    filings = [root]
+    gaps = {}
+    remaining = MAX_TOTAL
+
+    # Each descent resets native MIME numbering but shares the root's entire output budget.
+    def visit(parent, fmt, raw, depth):
+        """Keep successful siblings on gaps; a hard resource stop ends the whole walk."""
+        nonlocal remaining
+
+        # Expose only controlled codes, never parser details, file names or message headers.
+        def hold(code):
+            """Bind an inspection gap to its restricted occurrence."""
+            gaps.setdefault(parent.occurrence_id, set()).add(code)
+
+        if not raw:
+            hold("EMPTY_FILE")
+            return
+        if fmt == "eml":
+            parts = _mime_parts(raw, hold)
+        elif fmt in ("docx", "xlsx"):
+            parts = _office_parts(raw, fmt, hold)
+        elif fmt == "txt":
+            if (b"\0" in raw or raw.startswith((b"%PDF-", b"PK\x03\x04", OLE))
+                    or re.search(rb"(?im)^(mime-version|content-type|content-disposition):", raw)):
+                hold("AMBIGUOUS_TEXT")
+            return
+        else:
+            hold({"msg": "UNSUPPORTED_MSG", "pdf": "UNEXAMINED_PDF",
+                  "ole": "UNEXAMINED_OLE"}.get(fmt, "UNEXAMINED_FORMAT"))
+            return
+        try:
+            for part, name, kind, payload in parts:
+                if depth >= MAX_DEPTH:
+                    raise _Limit("DEPTH_LIMIT")
+                if len(filings) > MAX_PARTS:
+                    raise _Limit("PART_COUNT_LIMIT")
+                if len(payload) > MAX_PART or len(payload) > remaining:
+                    raise _Limit("PART_SIZE_LIMIT" if len(payload) > MAX_PART else "TOTAL_SIZE_LIMIT")
+                remaining -= len(payload)
+                if name is not None:
+                    try:
+                        if len(_parts(name)) != 1:
+                            raise ValueError("Not a literal filename.")
+                    except ValueError:
+                        hold("INVALID_PART_NAME")
+                        name = None
+                child_fmt = _format(name, kind, payload)
+                child = _child(parent, part, name, child_fmt, payload)
+                filings.append(child)
+                visit(child, child_fmt, payload, depth + 1)
+        except (BadZipFile, ZlibError, MessageError, ET.ParseError, ValueError, LookupError, EOFError, OverflowError,
+                RecursionError, NotImplementedError):
+            hold("PARSE_FAILED")
+
+    if root.size > MAX_ROOT:
+        gaps[root.occurrence_id] = {"ROOT_SIZE_LIMIT"}
+    else:
+        if type(data) is not bytes or len(data) != root.size:
+            raise ValueError("Inconsistent measured root.")
+        verify_sha256(data, root.digest)
+        if root.name.lower() in ("thumbs.db", ".ds_store", "desktop.ini") or root.name.startswith("~$") or root.fmt == "tmp":
+            return filings, {root.occurrence_id: {"SYSTEM_OR_TEMPORARY"}}
+        try:
+            visit(root, root.fmt, data, 0)
+        except _Limit as stop:
+            gaps.setdefault(root.occurrence_id, set()).add(str(stop))
+    return filings, gaps
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+
+# MARKDOWN ********************
+
+# ## Measure, compare and save
+# - **Checks:** Compare two scoped listings against an independent mount walk. Recheck file identity, size and modification time at the cutoff. Stop on incomplete enumeration, access changes or uncertain state.
+# - **Writes:** Confirm the measured capture in SQL before appending any rows. Append versions, links and then membership. Verify independently before marking the technical attempt successful. Exact replay adds no rows.
+# - **Recovery:** Only a confirmed local no-write failure allows the next case. Stop for interrupted tracking or uncertain writes. Never retry automatically or erase history.
 
 # CELL ********************
 
@@ -380,12 +1074,13 @@ def mounted_version(info, size, millis, cutoff_ns):
 
 # Hash the actual mounted file, not a listing, preview, re-encoded string or Spark binary column.
 def bronze_digest(path, size, millis, cutoff_ns, active):
-    """Return the digest and measured version after checking the pinned length and EOF."""
+    """Stream every hash. Buffer only one bounded inspection input, never a whole case."""
     location = '/lakehouse/default/' + path
     active()
     if os.path.realpath(location) != location:
         raise PermissionError('Redirected file.')
     digest = sha256()
+    inspection = bytearray() if size <= MAX_ROOT else None
     remaining = size
     with open(location, 'rb') as stream:
         before = os.fstat(stream.fileno())
@@ -399,77 +1094,117 @@ def bronze_digest(path, size, millis, cutoff_ns, active):
             if not chunk:
                 break
             digest.update(chunk)
+            if inspection is not None:
+                inspection.extend(chunk)
             remaining -= len(chunk)
         after = os.stat(location)
         if not os.path.samestat(before, after) or mounted_version(after, size, millis, cutoff_ns) != ns:
             raise _LocalFileChange('File changed while reading')
         if remaining:
             raise ValueError('Incomplete Bronze stream.')
-    return digest.hexdigest(), before
+    return digest.hexdigest(), before, bytes(inspection) if inspection is not None else None
 
 
-# Build one restricted root filing per path without inventing source facts or reader results.
-def baseline_document(key, stamp, receipt, relative, size, modified, digest):
-    """Project a measured Bronze file. The format is a filename hint, not a parsing result."""
-    case_id, capture_id = key
-    name = relative.rsplit('/', 1)[-1]
-    document = bronze_reference('document', case_id, relative)
-    suffix = name.rpartition('.')[2].lower() if '.' in name else ''
-    return DocumentInventory(
-        CaseID=case_id, EvidenceCaptureID=capture_id, OccurrenceID=bronze_reference('filing', case_id, relative),
-        DocumentID=document, DocumentVersionID=bronze_reference('version', document, digest),
-        OriginalRelativePath=relative, OriginalFileName=name, SourceRole='original', DocumentStatus='uncertain',
-        ContentHash=digest, SizeBytes=size, FileFormat=suffix or 'unknown', ExpectedReader='unassessed',
-        RecordCategory='unassessed', ArtifactType='file', Classification='unassessed', Sensitivity='restricted',
-        AccessScope='case-restricted', Provenance='BronzeOnly-TransferUnverified-AttachmentsUnexamined',
-        IntakeReference=receipt, CapturedAt=stamp, CutoffAt=stamp, SourceModifiedAt=modified,
-        DocumentDate=None, EffectiveDate=None, ContractVersion=CONTRACT_VERSION)
+# A second traversal must independently agree with both NotebookUtils enumerations.
+def verify_mounted_tree(root, files, folders, check):
+    """Never infer a removal from an incomplete or redirected listing."""
+    pending, seen, found = [root], {root}, {}
+    while pending:
+        folder = pending.pop()
+        location = "/lakehouse/default/" + folder
+        check("list")
+        if os.path.realpath(location) != location:
+            raise PermissionError("Unexpected mount.")
+        with os.scandir(location) as entries:
+            for item in entries:
+                path = folder + "/" + item.name
+                if item.is_symlink() or path in seen or path in found or len(_parts(item.name)) != 1:
+                    raise PermissionError("Ambiguous mount entry.")
+                if item.is_dir(follow_symlinks=False) and path in folders:
+                    seen.add(path)
+                    pending.append(path)
+                elif item.is_file(follow_symlinks=False) and path in files:
+                    found[path] = item.stat(follow_symlinks=False).st_size
+                else:
+                    raise _LocalFileChange("Originals changed during the scan")
+    if seen != folders or found != {path: size for path, (size, _) in files.items()}:
+        raise _LocalFileChange("Originals changed during the scan")
 
 
-# Spark catalog resolution is case-insensitive here; the physical OneLake paths are not.
-def check_inventory_pair(session, targets, destinations, check, *, key=None, count=0):
-    """Check both physical locations and schemas, reading keyed rows only after hashing."""
-    from delta.tables import DeltaTable
-    check('readback')
-    if session.conf.get('spark.databricks.delta.schema.autoMerge.enabled', 'false') != 'false':
-        raise ValueError('Disable schema merging.')
-    if not all(session.catalog.tableExists(name) is True for name in targets):
-        raise ValueError('Incomplete inventory installation.')
-    pair = []
-    kinds = (DocumentInventory, AttachmentHierarchy)
-    for name, destination, kind, limit in zip(targets, destinations, kinds, (count, 0), strict=True):
-        check('readback')
-        session.catalog.refreshTable(name)
-        location, = DeltaTable.forName(session, name).detail().select('location').limit(2).collect()
-        check_entry_path(notebookutils, location['location'], destination)
-        schema = inventory_schema(kind)
-        if key is None:
-            inventory_table(session, DeltaTable, name, schema)
-        else:
-            pair.append(inventory_rows(session, DeltaTable, name, schema, kind, key, limit))
-    return tuple(pair)
+# Missing list entries alone are not deletions. Require explicit absence of each former root.
+def confirm_removals(root, previous, current, check):
+    """Block removal if the literal file is present, redirected or cannot be checked."""
+    for key in previous.keys() - current.keys():
+        row = previous[key]
+        if row.ArtifactType != "file":
+            continue
+        relative = row.OriginalRelativePath
+        if not _parts(relative) or "#" in relative:
+            raise ValueError("Unexpected historical path.")
+        location = "/lakehouse/default/" + root + "/" + relative
+        check("list")
+        if os.path.realpath(location) != location:
+            raise PermissionError("Redirected former original.")
+        try:
+            os.stat(location)
+        except FileNotFoundError:
+            continue
+        raise _LocalFileChange("Originals changed during the scan")
 
 
-# Keep the case and capture predicates on both independent Delta reads, including empty snapshots.
-def save_baseline(session, targets, destinations, key, documents, replay, check):
-    """Write only new root rows. Refuse a partial installation, orphan rows or missing replay data."""
-    from delta.tables import DeltaTable
-    # Independent catalog refreshes protect against stale DataFrames and positional schema drift.
-    def verify(expected):
-        """Reject extra edges, duplicate roots and any difference in a persisted field."""
-        pair = check_inventory_pair(session, targets, destinations, check, key=key, count=len(expected))
-        verify_inventory_pair(expected, (), *pair)
+# Keep the scope path stable through edits and each part's own hash, version, nullable name and gaps.
+def observed_view(case_id, measured, gaps):
+    """Build unbound comparison values. Capture and receipt fields are assigned only after measurement."""
+    documents, edges = {}, {}
+    for item in measured:
+        key = item.occurrence_id
+        if key in documents:
+            raise ValueError("Duplicate occurrence.")
+        document = bronze_reference("document", case_id, item.relative) if not item.parent else bronze_reference("document", key)
+        documents[key] = dict(
+            CaseID=case_id, OccurrenceID=key, DocumentID=document,
+            DocumentVersionID=bronze_reference("version", document, item.digest),
+            OriginalRelativePath=item.relative, OriginalFileName=item.name, SourceRole="original",
+            DocumentStatus="uncertain", ContentHash=item.digest, SizeBytes=item.size, FileFormat=item.fmt,
+            ExpectedReader=item.fmt if item.fmt in ("eml", "docx", "xlsx", "pdf") else "unassessed",
+            RecordCategory="unassessed", ArtifactType="attachment" if item.parent else "file",
+            Classification="unassessed", Sensitivity="restricted", AccessScope="case-restricted",
+            Provenance="BronzeOnly-TransferUnverified",
+            SourceModifiedAt=item.modified, DocumentDate=None, EffectiveDate=None, ContractVersion=CONTRACT_VERSION)
+        if item.parent:
+            edges[key] = dict(CaseID=case_id, ChildOccurrenceID=key,
+                ParentOccurrenceID=item.parent, AttachmentID=item.part, RootOccurrenceID=item.root, Depth=item.depth)
+    return documents, edges, {key: ";".join(sorted(codes)) for key, codes in gaps.items()}
 
-    if not replay:
-        verify(())
-        if documents:
-            schema = inventory_schema(DocumentInventory)
-            rows = [tuple(getattr(d, column) for column in schema.names) for d in documents]
-            frame = session.createDataFrame(rows, schema, verifySchema=True)
-            inventory_table(session, DeltaTable, targets[0], schema)
-            check('append')
-            frame.write.mode('append').insertInto(targets[0], overwrite=False)
-    verify(documents)
+
+# A reversal is a new capture in the chain, not a replay of an older non-current snapshot.
+def prepare_capture(context, case_id, history, tracker, observation, root, check):
+    """Compare all members with the last committed view and resolve exact historical version pointers."""
+    previous, (old, old_edges, _) = current_capture(history, context, case_id, tracker)
+    docs, edges, gaps = observation
+    confirm_removals(root, old, docs, check)
+    predecessor = history[2][previous, "header"].PreviousCaptureID if previous else None
+    replay = previous is not None and snapshot_id(context, case_id, predecessor, *observation) == previous
+    capture = previous if replay else snapshot_id(context, case_id, previous, *observation)
+    stamp, prior = tracker.baseline_state(capture)
+    receipt = bronze_reference("readback", capture, stamp.isoformat())
+    if prior != (receipt if replay else None):
+        raise ValueError("Conflicting or missing inventory history.")
+    docs = {key: DocumentInventory(**row, EvidenceCaptureID=capture, IntakeReference=receipt,
+                                   CapturedAt=stamp, CutoffAt=stamp) for key, row in docs.items()}
+    edges = {key: AttachmentHierarchy(**row, EvidenceCaptureID=capture) for key, row in edges.items()}
+    view = docs, edges, gaps
+    changes = ({}, {}, {}) if replay else additions(history, case_id, capture, previous, *view)
+    if any(len(rows) + len(delta) > _HISTORY_LIMIT for rows, delta in zip(history, changes, strict=True)):
+        raise ValueError("Insufficient history readback budget.")
+    roots, prior_roots = docs.keys() - edges.keys(), old.keys() - old_edges.keys()
+    same = sum(document_value(docs[k]) == document_value(old[k]) for k in roots & prior_roots)
+    counts = dict(Discovered=len(roots), New=len(roots - prior_roots), Changed=len(roots & prior_roots) - same,
+                  Unchanged=same, Removed=len(prior_roots - roots),
+                  Duplicates=len(roots) - len({docs[k].ContentHash for k in roots}),
+                  Attachments=len(edges), AttachmentGaps=len(gaps),
+                  DocumentRows=len(changes[0]), EdgeRows=len(changes[1]), MembershipRows=len(changes[2]))
+    return capture, stamp, receipt, replay, view, changes, counts
 
 
 # Keep the supervised actions independent of the normal discovery entry point.
@@ -506,9 +1241,7 @@ def persist_originals(case_id, context, selection):
     if (mode != 'interactive' or type(case_id) is not str or case_id not in selection
             or selection != inventory_selection()):
         raise PermissionError('Not eligible for inventory.')
-    schema_name = 'dbo'
-    targets = inventory_targets(context, schema_name)
-    destinations = ('Tables/dbo/documentinventory', 'Tables/dbo/attachmenthierarchy')
+    targets = history_targets(context)
     store = notebook_execution_store(utils, mode=mode)
     store.verify_baseline_support()
 
@@ -517,7 +1250,7 @@ def persist_originals(case_id, context, selection):
         """Fail closed if the user, activity, workspace or default lakehouse changes."""
         store.require_token()
         current = utils.runtime.context
-        if (inventory_mode(current) != mode or inventory_targets(current, schema_name) != targets
+        if (inventory_mode(current) != mode or history_targets(current) != targets
                 or any(context[k] != current[k] for k in ('userId', 'activityId', 'currentWorkspaceId', 'defaultLakehouseId'))):
             raise PermissionError('Inventory context changed.')
 
@@ -529,7 +1262,6 @@ def persist_originals(case_id, context, selection):
     start = ExecutionRun(execution_id=attempt.execution_id, stage='inventory', mode=mode,
         principal_ref=attempt.principal_id, activity_ref=attempt.activity_id, authorization_ref=None,
         started_at=datetime.now(timezone.utc))
-    lake = context['defaultLakehouseId']
     track_execution(tracker, attempt, start)
 
     # Check the activity and credential locally between chunks.
@@ -552,23 +1284,32 @@ def persist_originals(case_id, context, selection):
     stop_reason = 'Originals or table checks failed'
     try:
         root = f'Files/Cases/{case_id}/Original_Documents'
-        check_shortcuts(context, root, utils, active, destinations=destinations)
-        check_inventory_pair(session, targets, destinations, check)
+        check_shortcuts(context, root, utils, active, destinations=_LOCATIONS)
+        history = read_history(session, targets, case_id, check)
         stop_reason = 'Originals could not be measured safely'
         files, folders = list_originals(utils, root, attempt, active=lambda: check('list'))
-        measured, mounted = [], {}
+        measured, mounted, gaps = [], {}, {}
         cutoff_ns = int(start.started_at.timestamp()) * 1000000000 + start.started_at.microsecond * 1000
         for path, (size, millis) in sorted(files.items()):
             if millis is not None and (type(millis) is not int or millis < 0):
                 raise ValueError('Invalid modification time.')
             check('open')
-            digest, mounted[path] = bronze_digest(path, size, millis, cutoff_ns, active)
+            digest, mounted[path], payload = bronze_digest(path, size, millis, cutoff_ns, active)
             ns = mounted[path].st_mtime_ns if millis is None else millis * 1000000
             modified = datetime.fromtimestamp(ns // 1000000000, timezone.utc).replace(microsecond=ns // 1000 % 1000000)
-            measured.append((path[len(root)+1:], size, modified, digest))
-        check_shortcuts(context, root, utils, active, destinations=destinations)
+            relative = path[len(root)+1:]
+            name = relative.rsplit("/", 1)[-1]
+            fmt = name.rpartition(".")[2].lower() if "." in name else ""
+            original = _Observation(bronze_reference("filing", case_id, relative), relative, name,
+                                    fmt or "unknown", size, modified, digest)
+            filings, issues = discover_attachments(original, payload)
+            del payload
+            measured.extend(filings)
+            gaps.update(issues)
+        check_shortcuts(context, root, utils, active, destinations=_LOCATIONS)
         if list_originals(utils, root, attempt, active=lambda: check('list')) != (files, folders):
             raise _LocalFileChange('Originals changed during the scan')
+        verify_mounted_tree(root, files, folders, check)
         for path, before in mounted.items():
             active()
             after = os.stat('/lakehouse/default/' + path)
@@ -576,23 +1317,21 @@ def persist_originals(case_id, context, selection):
                     or mounted_version(after, *files[path], cutoff_ns) != before.st_mtime_ns):
                 raise _LocalFileChange('Originals changed during the scan')
         check('readback')
-        versions = [bronze_reference('file', path, str(size), str(modified), digest)
-                    for path, size, modified, digest in measured]
-        capture_id = bronze_reference('bronze', attempt.workspace_id, lake, case_id, *versions)
         stop_reason = 'Inventory history or pending capture not confirmed'
-        stamp, prior = tracker.baseline_state(capture_id)
-        receipt = bronze_reference('readback', capture_id, stamp.isoformat())
-        if prior is not None and prior != receipt:
-            raise ValueError('Conflicting inventory receipt.')
+        observation = observed_view(case_id, measured, gaps)
+        capture_id, stamp, receipt, replay, view, changes, counts = prepare_capture(
+            context, case_id, history, tracker, observation, root, check)
         key = (case_id, capture_id)
-        documents = tuple(baseline_document(key, stamp, receipt, *item) for item in measured)
-        if prior is None:
+        if not replay:
+            check('append')
+            if read_history(session, targets, case_id, check) != history:
+                raise ValueError('Concurrent change to case history.')
             check('append')
             start = tracker.bind_baseline(capture_id, receipt)
             stop_reason = 'Pending capture: write or readback uncertain'
         else:
-            stop_reason = 'Read-only replay could not verify both tables'
-        save_baseline(session, targets, destinations, key, documents, prior is not None, check)
+            stop_reason = 'Read-only replay could not verify membership and both tables'
+        persist_capture(session, targets, history, changes, key, stamp, receipt, view, check)
         check('finish')
     except _LocalFileChange as error:
         if error.args in (('File size changed before reading',), ('File changed while reading',),
@@ -620,24 +1359,7 @@ def persist_originals(case_id, context, selection):
             raise _ConfirmedNoWrite(local_reason)
         raise _InventoryStop(stop_reason)
     tracker.finish_baseline(capture_id, receipt)
-    return {'Status': 'Unchanged' if prior else 'Saved', 'Files': len(documents),
-            'Bytes': sum(d.SizeBytes for d in documents),
-            'DuplicateFiles': len(documents) - len({d.ContentHash for d in documents}),
-            'SourceTransfer': 'Unverified', 'Attachments': 'Unexamined', 'Sealed': False}
-
-
-# This explicit interactive operation is never invoked by Run all or by discovery.
-def run_supervised_inventory():
-    """Use the current text CaseID and return only a confirmed aggregate, never a grant or raw error."""
-    try:
-        context = supervised_context()
-        return json.dumps(persist_originals(CaseID, context, inventory_selection()))
-    except _ConfirmedNoWrite:
-        failure = RuntimeError('Inventory stopped before writing. Check that the originals are stable before rerunning.')
-    except (AttributeError, ImportError, LookupError, NameError, TypeError, ValueError, RuntimeError, OSError,
-            OverflowError, PySparkException, Py4JError, EOFError, KeyboardInterrupt):
-        failure = RuntimeError('Inventory stopped. Check the scope and reconcile any attempt before retrying.')
-    raise failure from None
+    return replay, counts, view[2]
 
 
 # Keep only failed positions in this interactive session. Never serialize the lookup or return IDs.
@@ -681,50 +1403,6 @@ def locate_inventory_failure(position):
     raise failure from None
 
 
-# Explicit interactive action only. Never interpret a blank parameter as a batch request.
-def run_all_eligible_inventory():
-    """Print one balanced summary. Only independently confirmed case-local failures may continue."""
-    global _inventory_failures
-    _inventory_failures = _InventoryFailures()
-    counts = {'Total': 0, 'Saved': 0, 'Unchanged': 0, 'Failed': 0, 'NeedsReconciliation': 0,
-              'NotAttempted': 0, 'SourceTransfer': 'Unverified', 'Attachments': 'Unexamined', 'Sealed': False}
-    failures = []
-    position = None
-    try:
-        context = supervised_context()
-        selection = inventory_selection()
-        _inventory_failures.identity = _inventory_identity(context)
-        counts['Total'] = counts['NotAttempted'] = len(selection)
-        for position, case_id in enumerate(selection, 1):
-            counts['NotAttempted'] -= 1
-            try:
-                result = persist_originals(case_id, context, selection)
-            except _ConfirmedNoWrite as error:
-                counts['Failed'] += 1
-                failures.append({'Position': position, 'Reason': error.args[0], 'Action': 'Check files and rerun by CaseID'})
-                _inventory_failures.items[position] = case_id
-                continue
-            status = result['Status']
-            if status not in ('Saved', 'Unchanged'):
-                raise RuntimeError('Unconfirmed inventory result.')
-            counts[status] += 1
-    except (AttributeError, ImportError, LookupError, NameError, TypeError, ValueError, RuntimeError, OSError,
-            OverflowError, PySparkException, Py4JError, EOFError, KeyboardInterrupt) as error:
-        _inventory_failures.stopped = True
-        if position is None:
-            failures.append({'Reason': 'Session or selection unavailable', 'Action': 'Check scope before starting'})
-        else:
-            counts['NeedsReconciliation'] += 1
-            _inventory_failures.items[position] = case_id
-            reason = error.args[0] if type(error) is _InventoryStop else 'Scope or SQL tracking not confirmed'
-            failures.append({'Position': position, 'Reason': reason,
-                             'Action': 'Stop and reconcile before continuing'})
-    counts['Status'] = 'Stopped' if _inventory_failures.stopped else ('Incomplete' if failures else 'Complete')
-    if failures:
-        counts['Failures'] = failures
-    print(json.dumps(counts))
-    if failures:
-        raise RuntimeError('Inventory incomplete. Review the summary before taking action.')
 
 # METADATA ********************
 
@@ -735,16 +1413,74 @@ def run_all_eligible_inventory():
 
 # MARKDOWN ********************
 
-# ## Run metadata discovery or stop safely
-# - **Before running:** Require SemPy, requests, pyodbc and ODBC Driver 18 for SQL Server. SQL must confirm the same caller, database and both procedure permissions. A missing or expiring token stops discovery. There is no alternate login.
-# - **Stop** after a denial, timeout, cancellation or uncertain acknowledgement. Reconcile the original attempt before any manual recovery. Never retry automatically.
-# - **Discovery only:** `ChecksumsVerified`, `AttachmentsVerified` and `CompletenessVerified` are always false. This summary is not a capture, a processing decision or a write receipt.
+# ## Run and review the result
+# - **Cases:** One final summary reports `Total`, `Saved`, `Replayed`, `Failed`, `NeedsReconciliation` and `NotAttempted` as integer counts. Incomplete runs raise a controlled error after the summary.
+# - **Originals:** `Discovered`, `New`, `Changed`, `Unchanged`, `Removed` and `Duplicates` count roots in confirmed cases. Duplicate counts are extra equal-content paths within each case.
+# - **Attachments:** `Attachments` counts observed parts. `AttachmentGaps` counts affected filings. `AttachmentGapReasons` groups unresolved checks by code; a filing may have several. `DocumentRows`, `EdgeRows` and `MembershipRows` count new physical rows. Inventory success is not completeness.
+# - **Failures:** Positions start at one in the requested order. Review only the latest run privately. After correcting a confirmed no-write failure, enter the exact case text and run again. Never retry by position or retry an uncertain write.
 
 # CELL ********************
 
-# Return only a controlled status; do not expose capture metadata or service errors.
+# Both interactive selections use exactly the same SQL, byte measurement and storage path.
+def interactive_inventory(value):
+    """Print one sanitized summary. A committed inventory with coverage gaps is not a reader success."""
+    global _inventory_failures
+    _inventory_failures = _InventoryFailures()
+    result = dict(Total=0, Saved=0, Replayed=0, Failed=0, NeedsReconciliation=0, NotAttempted=0,
+                  Discovered=0, New=0, Changed=0, Unchanged=0, Removed=0, Duplicates=0, Attachments=0,
+                  AttachmentGaps=0, DocumentRows=0, EdgeRows=0, MembershipRows=0,
+                  SourceTransfer="Unverified", Sealed=False)
+    failures = []
+    gap_counts = {}
+    position = None
+    try:
+        context = supervised_context()
+        selection = inventory_selection()
+        if type(value) is not str or (value != "ALL" and value not in selection):
+            raise PermissionError("Not eligible.")
+        requested = selection if value == "ALL" else (value,)
+        _inventory_failures.identity = _inventory_identity(context)
+        result["Total"] = result["NotAttempted"] = len(requested)
+        for position, case_id in enumerate(requested, 1):
+            result["NotAttempted"] -= 1
+            try:
+                replay, changes, gaps = persist_originals(case_id, context, selection)
+            except _ConfirmedNoWrite as error:
+                result["Failed"] += 1
+                failures.append({"Position": position, "Reason": error.args[0], "Action": "Check files and rerun by CaseID"})
+                _inventory_failures.items[position] = case_id
+                continue
+            for name, count in changes.items():
+                result[name] += count
+            for reasons in gaps.values():
+                for code in reasons.split(";"):
+                    gap_counts[code] = gap_counts.get(code, 0) + 1
+            result["Replayed" if replay else "Saved"] += 1
+    except (AttributeError, ImportError, LookupError, NameError, TypeError, ValueError, RuntimeError, OSError,
+            OverflowError, PySparkException, Py4JError, EOFError, KeyboardInterrupt) as error:
+        _inventory_failures.stopped = True
+        if position is None:
+            failures.append({"Reason": "Session or selection unavailable", "Action": "Check scope before starting"})
+        else:
+            result["NeedsReconciliation"] += 1
+            _inventory_failures.items[position] = case_id
+            reason = error.args[0] if type(error) is _InventoryStop else "Scope or SQL tracking not confirmed"
+            failures.append({"Position": position, "Reason": reason, "Action": "Stop and reconcile before continuing"})
+    result["Status"] = "Stopped" if _inventory_failures.stopped else ("Incomplete" if failures else "InventorySaved")
+    result["AttachmentCoverage"] = ("Incomplete" if result["AttachmentGaps"] or failures
+                                    else "Examined" if result["Discovered"] else "NoOriginals")
+    if gap_counts:
+        result["AttachmentGapReasons"] = dict(sorted(gap_counts.items()))
+    if failures:
+        result["Failures"] = failures
+    print(json.dumps(result))
+    if failures:
+        raise RuntimeError("Inventory incomplete. Review the final summary before taking action.")
+
+
+# Normal Run all is the only router. No temporary cells and no interactive discovery fall-through.
 def run_inventory():
-    """Check readiness or list metadata under a fresh technical attempt. Never fall back to a writer."""
+    """Keep blank readiness inert and pipeline discovery separate from interactive persistence."""
     try:
         shared_readiness()
         context = notebookutils.runtime.context if "notebookutils" in globals() else None
@@ -753,13 +1489,14 @@ def run_inventory():
             raise PermissionError("Unexpected tracking or writer binding.")
         if type(CaseID) is str and CaseID == "" and mode != "pipeline":
             return mode, None
-        if mode == "offline" or type(CaseID) is not str or not CaseID.isascii() or not CaseID.isdigit():
-            failure = RuntimeError("Inventory stopped. A direct run and a text CaseID of ASCII digits are required.")
-        else:
+        if mode == "interactive":
+            return mode, None
+        if mode == "pipeline" and type(CaseID) is str and CaseID.isascii() and CaseID.isdigit():
             require_bronze(context)
             _execution_reference(context["activityId"], limit=256)
             tracker = notebook_discovery_tracker(notebookutils, mode=mode)
             return mode, discover_originals(CaseID, context, notebookutils, tracker)
+        failure = RuntimeError("Inventory stopped. Pipeline discovery requires a single numeric text case.")
     except (AttributeError, ImportError, LookupError, NameError, TypeError, ValueError, RuntimeError, OSError,
             OverflowError, PySparkException, Py4JError, KeyboardInterrupt):
         failure = RuntimeError("Inventory stopped. Reconcile the original attempt before retrying.")
@@ -767,12 +1504,12 @@ def run_inventory():
 
 
 _inventory_mode, _inventory_status = run_inventory()
-if _inventory_status is None:
-    print("Inventory definitions loaded. No storage or case checked.")
-elif _inventory_mode == "interactive":
-    print(_inventory_status)
-else:
+if _inventory_mode == "pipeline":
     notebookutils.notebook.exit(_inventory_status)
+elif type(CaseID) is str and CaseID == "":
+    print("Inventory definitions loaded. No storage or case checked.")
+else:
+    interactive_inventory(CaseID)
 
 # METADATA ********************
 
