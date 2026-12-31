@@ -14,7 +14,8 @@ CREATE PROCEDURE [dbo].[usp_StartExecution]
     @SectionID NVARCHAR(MAX) = NULL,
     @ParentExecutionRunID NVARCHAR(MAX) = NULL,
     @RetryOfExecutionRunID NVARCHAR(MAX) = NULL,
-    @BaselineCaptureID NVARCHAR(MAX) = NULL
+    @BaselineCaptureID NVARCHAR(MAX) = NULL,
+    @PendingCaptureID NVARCHAR(MAX) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -31,18 +32,49 @@ BEGIN
             OR DATALENGTH(@ExecutionRunID) <> 2 * LEN(@ExecutionRunID)
             THROW 51001, 'Invalid execution scope.', 1;
 
+        -- One irreversible reservation before any possible append. Never bind on a replayed request.
+        IF @PendingCaptureID IS NOT NULL
+        BEGIN
+            IF @ReadOnly <> 0 OR @BaselineCaptureID IS NOT NULL OR @AuthorizationRef IS NOT NULL
+                OR @StartedAt IS NULL OR DATEPART(TZOFFSET, @StartedAt) <> 0
+                OR @ActivityRef IS NULL OR DATALENGTH(@ActivityRef) <> 2 * LEN(@ActivityRef)
+                OR @EvidenceCaptureID IS NOT NULL OR @ParentExecutionRunID IS NOT NULL
+                OR @RetryOfExecutionRunID IS NOT NULL OR @ReportRunID IS NOT NULL OR @SectionID IS NOT NULL
+                OR @Stage IS NOT NULL OR @Mode IS NOT NULL
+                OR DATALENGTH(@PendingCaptureID) <> 86
+                OR LEFT(@PendingCaptureID, 7) COLLATE Latin1_General_100_BIN2 <> N'bronze-'
+                OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(@PendingCaptureID, 8, 36)) IS NULL
+                THROW 51029, 'Invalid pending inventory capture.', 1;
+            BEGIN TRANSACTION;
+            UPDATE dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
+            SET EvidenceCaptureID = @PendingCaptureID
+            WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
+              AND ActivityRef = @ActivityRef AND StartedAt = @StartedAt AND ExecutionRunID LIKE N'scan2-%'
+              AND Stage = 'inventory' AND Mode = 'interactive' AND Status = 'Running'
+              AND AuthorizationRef IS NULL AND EvidenceCaptureID IS NULL AND ReceiptRef IS NULL
+              AND ParentExecutionRunID IS NULL AND RetryOfExecutionRunID IS NULL
+              AND ReportRunID IS NULL AND SectionID IS NULL;
+            IF @@ROWCOUNT <> 1 THROW 51030, 'Pending inventory not confirmed.', 1;
+            COMMIT TRANSACTION;
+            SELECT @ExecutionRunID AS ExecutionRunID, @PendingCaptureID AS EvidenceCaptureID;
+            RETURN;
+        END;
+
         -- A running writer can check one content-addressed baseline without table SELECT rights.
         IF @BaselineCaptureID IS NOT NULL
         BEGIN
             IF @ReadOnly <> 1 OR DATALENGTH(@BaselineCaptureID) <> 86
                 OR LEFT(@BaselineCaptureID, 7) COLLATE Latin1_General_100_BIN2 <> N'bronze-'
                 OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(@BaselineCaptureID, 8, 36)) IS NULL
-                OR DATALENGTH(@AuthorizationRef) <> 2 * LEN(@AuthorizationRef)
+                OR (@AuthorizationRef IS NOT NULL AND DATALENGTH(@AuthorizationRef) <> 2 * LEN(@AuthorizationRef))
                 OR DATALENGTH(@ActivityRef) <> 2 * LEN(@ActivityRef)
                 OR NOT EXISTS (SELECT 1 FROM dbo.ExecutionRuns
                     WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
                       AND Stage = 'inventory' AND Status = 'Running' AND EvidenceCaptureID IS NULL
-                      AND AuthorizationRef = @AuthorizationRef AND ActivityRef = @ActivityRef)
+                      AND AuthorizationRef IS NOT DISTINCT FROM @AuthorizationRef AND ActivityRef = @ActivityRef
+                      AND (@AuthorizationRef IS NOT NULL OR (Mode = 'interactive'
+                           AND ParentExecutionRunID IS NULL AND RetryOfExecutionRunID IS NULL
+                           AND ReportRunID IS NULL AND SectionID IS NULL)))
                 THROW 51008, 'Inventory reservation not confirmed.', 1;
 
             -- A foreign or conflicting receipt must not be disclosed or treated as a new capture.
@@ -55,7 +87,7 @@ BEGIN
             SELECT MIN(StartedAt), MIN(ReceiptRef)
             FROM dbo.ExecutionRuns
             WHERE Stage = 'inventory' AND Status = 'Succeeded' AND EvidenceCaptureID = @BaselineCaptureID
-              AND PrincipalRef = @PrincipalRef AND AuthorizationRef = @AuthorizationRef
+              AND PrincipalRef = @PrincipalRef AND AuthorizationRef IS NOT DISTINCT FROM @AuthorizationRef
             HAVING COUNT(DISTINCT ReceiptRef) <= 1;
             RETURN;
         END;
@@ -77,8 +109,14 @@ BEGIN
         -- Validate before conversion to narrower columns, including single-character sections.
         IF @StartedAt IS NULL OR DATEPART(TZOFFSET, @StartedAt) <> 0
             OR (@AuthorizationRef IS NULL AND
-                (@Stage COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM N'discovery'
-                 OR @ParentExecutionRunID IS NOT NULL OR @RetryOfExecutionRunID IS NOT NULL))
+                (@ParentExecutionRunID IS NOT NULL OR @RetryOfExecutionRunID IS NOT NULL
+                 OR @ReportRunID IS NOT NULL OR @SectionID IS NOT NULL OR @EvidenceCaptureID IS NOT NULL
+                 OR (@Stage COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM N'discovery'
+                     AND (@Stage COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM N'inventory'
+                          OR @Mode COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM N'interactive'
+                          OR LEFT(@ExecutionRunID, 6) COLLATE Latin1_General_100_BIN2 <> N'scan2-'
+                          OR DATALENGTH(@ExecutionRunID) <> 84
+                          OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(@ExecutionRunID, 7, 36)) IS NULL))))
             OR CONVERT(DATETIME2(6), @StartedAt) > SYSUTCDATETIME()
             OR DATALENGTH(@Stage) > 96 OR DATALENGTH(@Mode) > 96
             OR @Stage COLLATE Latin1_General_100_BIN2 LIKE N'%[^a-z]%'
@@ -91,11 +129,22 @@ BEGIN
             THROW 51002, 'Invalid start fields.', 1;
 
         BEGIN TRANSACTION;
-        -- Serialize both Delta targets. A lost start or an unresolved failure is not a retry.
+        -- Only a terminal scan under the pending-before-write protocol with no pending capture
+        -- and the exact committed error is known not to have written. Older failures stay held.
         IF @Stage = N'inventory' AND EXISTS
-            (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
-             WHERE Stage = 'inventory' AND (Status = 'Running'
-                 OR (AuthorizationRef = @AuthorizationRef AND Status IN ('Failed', 'Rejected'))))
+            (SELECT 1 FROM dbo.ExecutionRuns AS r WITH (UPDLOCK, HOLDLOCK)
+             WHERE r.Stage = 'inventory' AND (r.Status = 'Running'
+                 OR (r.Status IN ('Failed', 'Rejected') AND
+                     ((r.AuthorizationRef IS NOT NULL AND r.AuthorizationRef IS NOT DISTINCT FROM @AuthorizationRef)
+                      OR (r.AuthorizationRef IS NULL AND
+                          (r.EvidenceCaptureID IS NOT NULL OR r.ReceiptRef IS NOT NULL
+                           OR LEFT(r.ExecutionRunID, 6) <> N'scan2-' OR DATALENGTH(r.ExecutionRunID) <> 84
+                           OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(r.ExecutionRunID, 7, 36)) IS NULL
+                           OR (SELECT COUNT_BIG(*) FROM dbo.ExecutionLog AS l
+                               WHERE l.ExecutionRunID = r.ExecutionRunID) <> 1
+                           OR NOT EXISTS (SELECT 1 FROM dbo.ExecutionLog AS l
+                               WHERE l.LogID = r.ExecutionRunID AND l.ExecutionRunID = r.ExecutionRunID
+                                 AND l.ReportRunID IS NULL AND l.ErrorCode = r.FailureCode AND l.LoggedAt = r.EndedAt)))))))
             THROW 51009, 'Reconcile inventory before starting another attempt.', 1;
 
         IF EXISTS (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
