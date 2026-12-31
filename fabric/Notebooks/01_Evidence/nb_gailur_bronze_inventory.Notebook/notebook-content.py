@@ -17,6 +17,10 @@
 # META           "workspace_id": "00000000-0000-0000-0000-000000000000"
 # META         }
 # META       ]
+# META     },
+# META     "environment": {
+# META       "environmentId": "f7d09371-1655-bb6b-4b91-50c20bd2614c",
+# META       "workspaceId": "00000000-0000-0000-0000-000000000000"
 # META     }
 # META   }
 # META }
@@ -567,6 +571,7 @@ def persist_capture(session, targets, history, changes, key, stamp, receipt, vie
 # - **Optional readers:** Use Python 3.11 or newer with child processes, `pypdf==6.10.2` for PDF and `olefile==0.47` for compound files. Readers share a ten-second deadline per original. Missing readers and timeouts leave gaps.
 # - **Reruns:** Newly discovered parts or changed coverage can create a capture without changing originals. If a previously measured child disappears or changes under identical parent bytes, no new capture is saved for that case. Check the readers before retrying.
 # - **Review:** Keep system, temporary, empty, oversized and unknown files for restricted review. Resolve linked records separately through the custodian. Do not infer missing content, delete originals or mark evidence complete.
+
 
 # CELL ********************
 
@@ -1539,6 +1544,7 @@ def discover_attachments(root, data):
 # - **Writes:** Confirm the measured capture in SQL before appending any rows. Append versions, links and then membership. Verify independently before marking the technical attempt successful. Exact replay adds no rows.
 # - **Recovery:** Only a confirmed local no-write failure allows the next case. Stop for interrupted tracking or uncertain writes. Never retry automatically or erase history.
 
+
 # CELL ********************
 
 import os
@@ -1949,6 +1955,7 @@ def locate_inventory_failure(position):
 # - **Originals:** `Discovered`, `New`, `Changed`, `Unchanged`, `Removed` and `Duplicates` count roots in confirmed cases. Duplicate counts are extra equal-content paths within each case.
 # - **Attachments:** `Attachments` counts observed parts. `AttachmentGaps` counts affected filings. `AttachmentGapReasons` groups unresolved checks by code; a filing may have several. `AttachmentReview` groups affected filings by action, not missing documents. `DocumentRows`, `EdgeRows` and `MembershipRows` count new physical rows. Inventory success is not completeness.
 # - **Failures:** Positions start at one in the requested order. Review only the latest run privately. After correcting a confirmed no-write failure, enter the exact case text and run again. Never retry by position or retry an uncertain write.
+
 
 # CELL ********************
 
