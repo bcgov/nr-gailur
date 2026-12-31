@@ -20,7 +20,20 @@
 
 Restore the blank parameter after use. Do not commit case values or outputs. Review the final counts and attachment gaps even on success. A confirmed local failure before writing can be reported while later cases continue. Correct it and rerun by exact ID, not by list position. On an uncertain write or missing acknowledgement, stop and reconcile the original SQL attempt and all three Delta tables before retrying.
 
-The notebook inspects nested MIME messages and internal DOCX/XLSX relationships. It retains metadata for PDFs, OLE objects and Outlook MSG files but does not inspect their contents for further attachments. `AttachmentGapReasons` explains incomplete coverage without reporting filenames. The attachment inspection limits are 8 MiB per original, 4 MiB per part, 16 MiB of decoded parts per original, four levels and 128 parts. Larger originals still receive a checksum.
+### Attachment coverage
+
+The notebook uses Python's built-in readers for nested MIME messages and internal DOCX/XLSX relationships. It never opens external references or runs macros. It does not require an AI service. For additional formats, validate these pinned libraries and their dependencies in an approved Fabric Environment attached to the notebook. The notebook installs nothing.
+
+| Reader | What it inventories | What still needs review |
+| --- | --- | --- |
+| `olefile==0.47` | Unicode Outlook `IPM.Note` files with by-value attachments, including standalone nested MSG files, and supported Office Package and Ole10Native payloads | Embedded Outlook storage has no standalone file bytes. It and its descendants remain flagged rather than receiving invented hashes or incorrect parent links. Other message classes and unsupported binary structures also require review. |
+| `pypdf==6.10.2` | Reachable PDF file specifications with classic cross-references and raw or single Flate streams. Multiple links to one specification count once. | Encrypted files, compressed cross-references and unsupported stream filters remain flagged. This does not extract page text. |
+
+Use Python 3.11 or later. The optional readers run as child processes with a shared ten-second deadline per original. Check the actual runtime with synthetic fixtures before using live files. Missing or incompatible readers, parser errors, timeouts and resource limits leave explicit gaps. Inspection limits are 8 MiB per original, 4 MiB per part, 16 MiB of decoded parts per original, four levels and 128 parts. Larger originals still receive a checksum.
+
+`AttachmentGapReasons` counts affected occurrences per reason. `AttachmentReview` groups them by next action. Categories can overlap; neither count measures missing files. Keep empty, temporary, unknown and linked items for review. A saved inventory does not establish complete attachment coverage.
+
+When readers improve, newly discovered parts or changed gaps can create a new capture even if all original files are unchanged. With the same readers and observations, the next replay adds no rows. If a known child disappears or changes while its parent's bytes are identical, the case fails before writing. Check the runtime, reader versions and limits before retrying that case.
 
 ### Reading a capture
 
