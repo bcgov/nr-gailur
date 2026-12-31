@@ -3,7 +3,7 @@
   "metadata": {
     "type": "Notebook",
     "displayName": "nb_gailur_bronze_inventory",
-    "description": "List Bronze originals or, with separate authorization, record a checksum baseline for one case. Source transfer and attachments remain unverified."
+    "description": "Interactive Run all writes incremental Bronze inventory for one eligible case or ALL. Pipelines list metadata only."
   },
   "config": {
     "version": "2.0",

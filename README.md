@@ -2,7 +2,9 @@
 
 By the end of the project, GAILUR aims to generate a draft of every section of a Land Use Report for officer review. The first phase focuses on **Status** and **First Nation consultation**.
 
-This repository contains three lakehouse definitions, an empty Fabric SQL database project, two validation notebooks with a no-data readiness check and a runtime Variable Library. It contains no case documents, processing pipelines or user-defined tables.
+This repository contains three lakehouse definitions, the operations SQL project, validation and inventory notebooks, and a runtime Variable Library. It contains no case documents.
+
+**Bronze inventory:** Interactive **Run all** with a nonblank `CaseID` now reads files and writes inventory. Review the [setup and run instructions](fabric/Notebooks/01_Evidence/README.md) first. The [capture index Spark SQL](deployment/bronze/InventoryCaptureMembership.sql) is a separate setup step, not a Fabric Git deployment or an operations database migration.
 
 ## Proposed workflow
 
