@@ -1,0 +1,4 @@
+dependencies:
+  - pip:
+      - olefile==0.47
+      - pypdf==7.4.2
