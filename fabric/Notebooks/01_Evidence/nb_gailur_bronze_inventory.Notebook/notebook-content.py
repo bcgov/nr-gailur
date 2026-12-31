@@ -568,7 +568,7 @@ def persist_capture(session, targets, history, changes, key, stamp, receipt, vie
 # - **Office objects:** Inspect only direct Package and embedded Ole10Native streams in Office objects. Unlinked binary parts, other streams and linked objects require review.
 # - **Limits:** Stream SHA-256 for every original. Inspect at most 8 MiB per original, 4 MiB per part and 16 MiB of parts per root, up to four levels and 128 parts. Keep only metadata and controlled gaps.
 # - **Office limits:** At most 1,024 ZIP members, 2,048 relationships and 16 MiB inflated per package. Unmatched embedded members are partial observations. Invalid or missing relationships are gaps.
-# - **Optional readers:** Use Python 3.11 or newer with child processes, `pypdf==6.10.2` for PDF and `olefile==0.47` for compound files. Readers share a ten-second deadline per original. Missing readers and timeouts leave gaps.
+# - **Optional readers:** Use Python 3.11 or newer with child processes, `pypdf==7.4.2` for PDF and `olefile==0.47` for compound files. Readers share a ten-second deadline per original. Missing readers and timeouts leave gaps.
 # - **Reruns:** Newly discovered parts or changed coverage can create a capture without changing originals. If a previously measured child disappears or changes under identical parent bytes, no new capture is saved for that case. Check the readers before retrying.
 # - **Review:** Keep system, temporary, empty, oversized and unknown files for restricted review. Resolve linked records separately through the custodian. Do not infer missing content, delete originals or mark evidence complete.
 
@@ -861,24 +861,35 @@ def _file_tree(tree):
 def inspect_pdf(raw, part_limit, count_limit, total_limit):
     """Return byte-exact embedded streams and controlled gaps; never inspect page contents as files."""
     from pypdf import PdfReader, __version__
+    from pypdf.errors import PdfReadError
     from pypdf.generic import IndirectObject, StreamObject, TextStringObject
 
     parts, gaps = [], []
-    if __version__ != "6.10.2":
+    if __version__ != "7.4.2":
         return [], ["UNEXAMINED_PDF"]
     if not raw.startswith(b"%PDF-") or not raw.rstrip().endswith(b"%%EOF"):
         return [], ["PARSE_FAILED"]
 
     class ClassicReader(PdfReader):
+        # The default hybrid reader logs a warning and continues with an incomplete table.
+        def _try_read_xref_stm(self, stream, xref_stm):
+            """Reject hybrid tables instead of reporting partial results as complete."""
+            raise _UnsupportedXref
+
         # pypdf otherwise inflates compressed metadata before the adapter can bound it.
         def _read_pdf15_xref_stream(self, stream):
-            """Reject compressed or hybrid references before any stream decode."""
+            """Reject compressed references before any stream decode."""
             raise _UnsupportedXref
 
     try:
         reader = ClassicReader(BytesIO(raw), strict=True, root_object_recovery_limit=0)
     except _UnsupportedXref:
         return [], ["UNEXAMINED_PDF_XREF"]
+    except PdfReadError as error:
+        # The primary cross-reference stream path wraps the rejection in PdfReadError.
+        if isinstance(error.__cause__, _UnsupportedXref):
+            return [], ["UNEXAMINED_PDF_XREF"]
+        raise
     if reader.is_encrypted:
         return [], ["ENCRYPTED"]
     if sum(map(len, reader.xref.values())) + len(reader.xref_objStm) > 4096:
