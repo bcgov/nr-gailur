@@ -59,9 +59,22 @@ CREATE TABLE [dbo].[ExecutionRuns]
         AND [PrincipalRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([PrincipalRef]) = 2 * LEN([PrincipalRef])
         AND [ActivityRef] LIKE N'[A-Za-z0-9]%' AND [ActivityRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
         AND [ActivityRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([ActivityRef]) = 2 * LEN([ActivityRef])
-        -- A fresh metadata listing is technical tracking, not an approval or a recovery grant.
-        AND (([AuthorizationRef] IS NULL AND [Stage] = 'discovery'
-              AND [ParentExecutionRunID] IS NULL AND [RetryOfExecutionRunID] IS NULL)
+        -- Only standalone discovery or a supervised interactive Bronze baseline may omit a reference.
+        AND (([AuthorizationRef] IS NULL AND [ParentExecutionRunID] IS NULL AND [RetryOfExecutionRunID] IS NULL
+              AND [ReportRunID] IS NULL AND [SectionID] IS NULL
+              AND ([Stage] = 'discovery' OR
+                   ([Stage] = 'inventory' AND [Mode] = 'interactive' AND
+                     (([Status] <> 'Succeeded' AND [ReceiptRef] IS NULL AND
+                       ([EvidenceCaptureID] IS NULL OR
+                        ([EvidenceCaptureID] <> [ExecutionRunID] AND DATALENGTH([EvidenceCaptureID]) = 86
+                         AND LEFT([EvidenceCaptureID], 7) = N'bronze-'
+                         AND TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING([EvidenceCaptureID], 8, 36)) IS NOT NULL)))
+                      OR ([Status] = 'Succeeded' AND [EvidenceCaptureID] IS NOT NULL AND [ReceiptRef] IS NOT NULL
+                          AND [ReceiptRef] <> [ExecutionRunID] AND [EvidenceCaptureID] <> [ExecutionRunID]
+                          AND DATALENGTH([EvidenceCaptureID]) = 86 AND LEFT([EvidenceCaptureID], 7) = N'bronze-'
+                          AND TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING([EvidenceCaptureID], 8, 36)) IS NOT NULL
+                          AND DATALENGTH([ReceiptRef]) = 90 AND LEFT([ReceiptRef], 9) = N'readback-'
+                          AND TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING([ReceiptRef], 10, 36)) IS NOT NULL)))))
              OR ([AuthorizationRef] IS NOT NULL AND [AuthorizationRef] LIKE N'[A-Za-z0-9]%'
                  AND [AuthorizationRef] NOT LIKE N'%[^-A-Za-z0-9_]%'
                  AND [AuthorizationRef] LIKE N'%[-A-Za-z_]%' AND DATALENGTH([AuthorizationRef]) = 2 * LEN([AuthorizationRef])))

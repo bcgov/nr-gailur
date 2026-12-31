@@ -1293,7 +1293,8 @@ def trusted_registration_request(services: RegistrationServices, attempt: Regist
 # ## 9. Track a technical attempt
 # - **Start:** Call `track_execution` with the bound writer, its attempt and matching `ExecutionRun`. Omit `outcome` for a new start. Confirm the stored start before any lookup.
 # - **Finish:** Supply the same start and one controlled outcome. The writer confirms the change and returns the stored attempt. Verify the restricted receipt before success.
-# - **Automatic discovery:** Only a fresh listing without a parent or retry can omit authorization references. Leave capture, section and report empty. On success SQL uses the execution ID as a technical receipt, not as evidence or permission.
+# - **Automatic discovery:** A fresh listing without a parent or retry can omit authorization references. Leave capture, section and report empty. Only discovery can use its execution ID as a technical receipt.
+# - **Supervised inventory:** Start a fresh standalone interactive attempt without a reference. Bind a new capture before append. A read-only replay must match both stored projections and the prior SQL receipt without reserving a write. Linked recovery still needs a reference.
 # - **Timing:** Use the UTC start and end times for duration. Keep capture, report, parent and retry references separate. Never log a case number or raw error.
 # - **Stop:** A denial, cancellation, failure or uncertain acknowledgement stops work. Reconcile manually. Only a new linked attempt with fresh authority may retry.
 # - **Limits:** Loading, readiness and settings checks do not connect, create attempts or grant access.
@@ -1340,8 +1341,20 @@ class ExecutionRun:
             _execution_reference(ref, limit=256)
         if self.authorization_ref is not None:
             _execution_reference(self.authorization_ref, limit=256)
-        elif self.stage != "discovery" or self.parent_id is not None or self.retry_of is not None:
-            raise ValueError("An authorization reference is required for this attempt.")
+        else:
+            if any(ref is not None for ref in (self.parent_id, self.retry_of, self.report_run_id, self.section_id)):
+                raise ValueError("Linked attempts require an authorization reference.")
+            if self.stage == "inventory" and self.mode == "interactive":
+                if self.status != "Succeeded" and self.receipt_ref is not None:
+                    raise ValueError("Pending or failed inventory cannot have a receipt.")
+                for prefix, ref in (("bronze-", self.capture_id), ("readback-", self.receipt_ref)):
+                    if ref is None and self.status != "Succeeded":
+                        continue
+                    if (not isinstance(ref, str) or ref == self.execution_id or not ref.startswith(prefix)
+                            or str(UUID(ref[len(prefix):])) != ref[len(prefix):]):
+                        raise ValueError("Invalid measured capture or inventory readback.")
+            elif self.stage != "discovery":
+                raise ValueError("An authorization reference is required for this attempt.")
         for ref in (self.capture_id, self.report_run_id, self.parent_id, self.retry_of):
             if ref is not None:
                 _execution_reference(ref)
@@ -1389,10 +1402,10 @@ def _execution_outcome(outcome) -> str:
     raise ValueError("Unknown execution outcome.")
 
 
-# Keep technical identity separate from registration, verified writing and retry authority.
+# Technical identity does not grant access, register a case or authorize a retry.
 @dataclass(frozen=True, kw_only=True, repr=False)
-class DiscoveryAttempt:
-    """One direct listing, bound to its Fabric activity and the lifetime of its SQL credential."""
+class _DirectAttempt:
+    """One direct activity, bound to the lifetime of its SQL credential."""
 
     store: "ExecutionDatabase"
     principal_id: str
@@ -1410,11 +1423,24 @@ class DiscoveryAttempt:
         if (self.store._principal() != self.principal_id or context["activityId"] != self.activity_id
                 or context["currentWorkspaceId"] != self.workspace_id
                 or self.mode != ("pipeline" if context["isForPipeline"] else "interactive")):
-            raise PermissionError("Discovery identity changed.")
+            raise PermissionError("Direct execution identity changed.")
+
+
+# Keep discovery and inventory attempts distinct even within the same interactive session.
+class DiscoveryAttempt(_DirectAttempt):
+    """A new metadata-only listing, never an inventory writer."""
+
+
+# The version prefix distinguishes executions that must bind before writing from older unknowns.
+@dataclass(frozen=True, kw_only=True, repr=False)
+class InventoryAttempt(_DirectAttempt):
+    """A fresh supervised interactive Bronze scan, never a recovery or processing attempt."""
+
+    execution_id: str = field(default_factory=lambda: "scan2-" + str(uuid4()), init=False)
 
 
 # Use the same conditional writer for manual and pipeline attempts. Never retry a lost acknowledgement.
-def track_execution(services, attempt: RegistrationAttempt | DiscoveryAttempt, start: ExecutionRun,
+def track_execution(services, attempt: RegistrationAttempt | _DirectAttempt, start: ExecutionRun,
                     *, outcome=None) -> ExecutionRun:
     """Confirm one start or an explicit end and read it back under current authority.
 
@@ -1422,12 +1448,15 @@ def track_execution(services, attempt: RegistrationAttempt | DiscoveryAttempt, s
     It must enforce insert-once, one linked retry and conditional end atomically.
     A missing acknowledgement requires manual reconciliation, never another automatic call.
     """
-    if type(attempt) not in (RegistrationAttempt, DiscoveryAttempt) or type(start) is not ExecutionRun or start.status != "Running":
+    if (type(attempt) not in (RegistrationAttempt, DiscoveryAttempt, InventoryAttempt)
+            or type(start) is not ExecutionRun or start.status != "Running"):
         raise ValueError("Expected an authorized attempt and its starting record.")
-    if type(attempt) is DiscoveryAttempt and (
-            start.stage != "discovery" or start.mode != attempt.mode or start.parent_id is not None
-            or start.retry_of is not None or start.authorization_ref is not None):
-        raise PermissionError("Technical identity is for new discovery only.")
+    if isinstance(attempt, _DirectAttempt):
+        stage = "discovery" if type(attempt) is DiscoveryAttempt else "inventory"
+        if (start.stage != stage or start.mode != attempt.mode or start.parent_id is not None
+                or start.retry_of is not None or start.authorization_ref is not None
+                or (outcome is None and start.capture_id is not None)):
+            raise PermissionError("Technical attempt scope mismatch.")
     attempt.require_active()
     if ((start.execution_id, start.principal_ref, start.activity_ref, start.authorization_ref) !=
             (attempt.execution_id, attempt.principal_id, attempt.activity_id, attempt.approval_reference)
@@ -1470,7 +1499,7 @@ def track_execution(services, attempt: RegistrationAttempt | DiscoveryAttempt, s
             if current != start:
                 raise ValueError("Conflicting start.")
             attempt.require_active()
-            if type(attempt) is DiscoveryAttempt:
+            if isinstance(attempt, _DirectAttempt):
                 _confirm_outcome(services, attempt.execution_id, code)
             else:
                 confirm_validation_outcome(services, attempt, code)
@@ -1681,6 +1710,17 @@ class ExecutionDatabase:
         if row != (self.database, 12, 1, 1, 1):
             raise PermissionError("SQL discovery access not confirmed.")
 
+    # The discovery-only procedure versions cannot finalize a capture resolved after streaming.
+    def verify_baseline_support(self) -> None:
+        """Stop before an inventory start or file access if either procedure is out of date."""
+        row = self._call(
+            "SELECT COUNT(*) FROM sys.parameters WHERE ((name=N'@BaselineCaptureID' "
+            "AND object_id IN (OBJECT_ID(N'dbo.usp_StartExecution'),OBJECT_ID(N'dbo.usp_EndExecution'))) "
+            "OR (name=N'@PendingCaptureID' AND object_id=OBJECT_ID(N'dbo.usp_StartExecution'))) "
+            "AND CONVERT(uniqueidentifier,SUSER_SID())=CONVERT(uniqueidentifier,?)", (self._principal(),))
+        if row != (3,):
+            raise PermissionError("Inventory SQL binding unavailable.")
+
     # Bind data as parameters only. A new connection for each read observes committed state.
     def _call(self, statement: str, parameters: tuple) -> tuple | None:
         """Use one bounded ODBC call. Never replay an interrupted call or return driver diagnostics."""
@@ -1743,7 +1783,7 @@ class SqlExecutionTracker:
     """Bind one trusted attempt and permitted scope, never an operator-provided grant."""
 
     store: ExecutionDatabase
-    attempt: RegistrationAttempt | DiscoveryAttempt
+    attempt: RegistrationAttempt | _DirectAttempt
     stage: str
     mode: str
     receipt_ref: str | None
@@ -1755,15 +1795,76 @@ class SqlExecutionTracker:
     _start: ExecutionRun | None = field(default=None, init=False)
     _end_ack: datetime | None = field(default=None, init=False)
     _pending: str | None = field(default=None, init=False)
+    _baseline: str | None = field(default=None, init=False)
+    _expected_receipt: str | None = field(default=None, init=False)
+
+    # Require the reservation and the first committed receipt before deciding between append and replay.
+    def baseline_state(self, capture_id: str) -> tuple[datetime, str | None]:
+        """Return the first successful start and receipt, or this start for an unseen capture."""
+        a = self.confirm_attempt(self.store.runtime.context)
+        if (self.stage != "inventory" or self.capture_id is not None or self._start is None
+                or self._pending is not None or self.read_execution(a.execution_id) != self._start
+                or not capture_id.startswith("bronze-") or str(UUID(capture_id[7:])) != capture_id[7:]):
+            raise PermissionError("No running inventory reservation.")
+        row = self.store._call(
+            "EXEC dbo.usp_StartExecution @ExecutionRunID=?, @PrincipalRef=?, @ReadOnly=1, "
+            "@AuthorizationRef=?, @ActivityRef=?, @BaselineCaptureID=?",
+            (a.execution_id, a.principal_id, a.approval_reference, a.activity_id, capture_id))
+        if row == (None, None):
+            return self._start.started_at, None
+        if row is None or len(row) != 2 or _sql_utc(row[0]) >= self._start.started_at:
+            raise RuntimeError("Unresolved inventory history.")
+        _execution_reference(row[1])
+        return _sql_utc(row[0]), row[1]
+
+    # Commit and independently read the measured capture before the first possible append.
+    def bind_baseline(self, capture_id: str, receipt: str) -> ExecutionRun:
+        """A missing acknowledgement leaves the reservation unresolved. Never replay this transition."""
+        stamp, prior = self.baseline_state(capture_id)
+        if (type(self.attempt) is not InventoryAttempt or self._start.capture_id is not None
+                or receipt != bronze_reference("readback", capture_id, stamp.isoformat()) or prior is not None):
+            raise ValueError("Unexpected baseline receipt.")
+        start = self._start
+        expected = replace(start, capture_id=capture_id)
+        self._pending = "bind"
+        ack = self.store._call(
+            "EXEC dbo.usp_StartExecution @ExecutionRunID=?, @PrincipalRef=?, @ReadOnly=0, @ActivityRef=?, "
+            "@StartedAt=?, @PendingCaptureID=?",
+            (start.execution_id, start.principal_ref, start.activity_ref, start.started_at.isoformat(), capture_id))
+        if ack != (start.execution_id, capture_id) or self.read_execution(start.execution_id) != expected:
+            raise RuntimeError("Unconfirmed pending inventory.")
+        self._start = expected
+        self._baseline = capture_id
+        self._expected_receipt = receipt
+        self._pending = None
+        return expected
+
+    # Only a prior committed receipt permits a read-only replay without a pending write.
+    def finish_baseline(self, capture_id: str, receipt: str) -> ExecutionRun:
+        """Recheck the original receipt after both stored projections have been verified."""
+        if self._baseline is None:
+            stamp, prior = self.baseline_state(capture_id)
+            if (type(self.attempt) is not InventoryAttempt or prior is None or receipt != prior
+                    or receipt != bronze_reference("readback", capture_id, stamp.isoformat())):
+                raise RuntimeError("Read-only replay not confirmed.")
+            self._baseline, self._expected_receipt = capture_id, prior
+        if self._baseline != capture_id or receipt != self._expected_receipt:
+            raise RuntimeError("Inventory receipt changed.")
+        self.receipt_ref = receipt
+        return track_execution(self, self.attempt, self._start, outcome="VALIDATED")
 
     # Recheck the executing identity and direct activity, not a saved operator-supplied context.
-    def confirm_attempt(self, context) -> RegistrationAttempt | DiscoveryAttempt:
-        """Recheck a bound technical listing or an existing approval without prompting."""
+    def confirm_attempt(self, context) -> RegistrationAttempt | _DirectAttempt:
+        """Recheck a direct technical operation or an existing authorization without prompting."""
         a = self.attempt
-        if type(a) is DiscoveryAttempt:
-            if (self.stage != "discovery" or a.store is not self.store or self.receipt_ref is not None
-                    or self.retry_of is not None or self.parent_id is not None):
-                raise PermissionError("Invalid technical listing scope.")
+        if type(a) in (DiscoveryAttempt, InventoryAttempt):
+            stage = "discovery" if type(a) is DiscoveryAttempt else "inventory"
+            if (self.stage != stage or a.store is not self.store or self.mode != a.mode
+                    or (stage == "inventory" and self.mode != "interactive")
+                    or (stage == "discovery" and self.receipt_ref is not None)
+                    or any(v is not None for v in (self.retry_of, self.parent_id, self.capture_id,
+                                                  self.report_run_id, self.section_id))):
+                raise PermissionError("Invalid technical attempt scope.")
         elif type(a) is not RegistrationAttempt:
             raise PermissionError("Approved tracking attempt required.")
         a.require_active()
@@ -1777,20 +1878,23 @@ class SqlExecutionTracker:
         return a
 
     # Compare every immutable field against the binding; only the caller's UTC start varies.
-    def authorize_execution(self, attempt: RegistrationAttempt | DiscoveryAttempt, start: ExecutionRun,
+    def authorize_execution(self, attempt: RegistrationAttempt | _DirectAttempt, start: ExecutionRun,
                             code: str | None) -> bool:
         """Bind the exact attempt before reads and reject another stage, session or start."""
         a = self.confirm_attempt(self.store.runtime.context)
         expected = ExecutionRun(execution_id=a.execution_id, stage=self.stage, mode=self.mode,
                                 principal_ref=a.principal_id, activity_ref=a.activity_id,
                                 authorization_ref=a.approval_reference, started_at=start.started_at,
-                                capture_id=self.capture_id, report_run_id=self.report_run_id, section_id=self.section_id,
+                                capture_id=self._start.capture_id if type(a) is InventoryAttempt and self._start else self.capture_id,
+                                report_run_id=self.report_run_id, section_id=self.section_id,
                                 parent_id=self.parent_id, retry_of=self.retry_of)
         if (attempt != a or expected != start or self._start not in (None, start)
                 or self._pending is not None or (code is not None and self._start is None)):
             raise PermissionError("Attempt scope changed.")
         if code == "VALIDATED" and not (self.stage == "discovery" and self.receipt_ref is None):
             _execution_reference(self.receipt_ref, limit=256)
+            if type(a) is InventoryAttempt and (self._baseline is None or self.receipt_ref != self._expected_receipt):
+                raise PermissionError("No measured inventory capture.")
         return True
 
     # Match the trusted report binding; SQL independently checks the request and capture before insert.
@@ -1807,6 +1911,7 @@ class SqlExecutionTracker:
         if expected is None and self.stage == current.stage == "discovery":
             expected = self.attempt.execution_id
         return (current.execution_id == self.attempt.execution_id and current.status == "Succeeded"
+                and (self._baseline is None or current.capture_id == self._baseline)
                 and current.receipt_ref is not None and current.receipt_ref == expected)
 
     # Use explicit read mode, never a blind second start or a broad table SELECT.
@@ -1863,11 +1968,16 @@ class SqlExecutionTracker:
             raise PermissionError("Unbound tracking outcome.")
         self.authorize_execution(self.attempt, start, code)
         self._pending = "finish"
-        ack = self.store._call(
-            "EXEC dbo.usp_EndExecution @ExecutionRunID=?, @PrincipalRef=?, @ActivityRef=?, "
-            "@AuthorizationRef=?, @StartedAt=?, @OutcomeCode=?, @ReceiptRef=?",
-            (execution_id, start.principal_ref, start.activity_ref, start.authorization_ref,
-             start.started_at.isoformat(), code, self.receipt_ref if code == "VALIDATED" else None))
+        sql = ("EXEC dbo.usp_EndExecution @ExecutionRunID=?, @PrincipalRef=?, @ActivityRef=?, "
+               "@AuthorizationRef=?, @StartedAt=?, @OutcomeCode=?, @ReceiptRef=?")
+        args = (execution_id, start.principal_ref, start.activity_ref, start.authorization_ref,
+                start.started_at.isoformat(), code, self.receipt_ref if code == "VALIDATED" else None)
+        if self._baseline is not None and code == "VALIDATED":
+            if self.stage != "inventory" or start.capture_id not in (None, self._baseline):
+                raise PermissionError("Unexpected inventory capture.")
+            sql += ", @BaselineCaptureID=?"
+            args += (self._baseline,)
+        ack = self.store._call(sql, args)
         status = {"VALIDATED": "Succeeded", "DENIED": "Rejected"}.get(code, "Failed")
         if ack is None or len(ack) != 3 or ack[:2] != (execution_id, status):
             raise RuntimeError("Finish not acknowledged.")
@@ -1876,7 +1986,7 @@ class SqlExecutionTracker:
 
 
 # Acquire a single credential after resolving the target and validating the original direct activity.
-def notebook_discovery_tracker(utils, *, mode: str) -> SqlExecutionTracker:
+def notebook_execution_store(utils, *, mode: str) -> ExecutionDatabase:
     """Check the driver, metadata, identity and permissions before creating a technical attempt."""
     import pyodbc
 
@@ -1905,7 +2015,13 @@ def notebook_discovery_tracker(utils, *, mode: str) -> SqlExecutionTracker:
     check_binding()
     store.verify_discovery_access()
     check_binding()
-    return discovery_tracker(store, mode=mode)
+    return store
+
+
+# A fresh technical listing cannot be promoted to inventory authority.
+def notebook_discovery_tracker(utils, *, mode: str) -> SqlExecutionTracker:
+    """Bind discovery to the same checked connection path as the restricted writer."""
+    return discovery_tracker(notebook_execution_store(utils, mode=mode), mode=mode)
 
 
 # Retain explicit approved bindings for other callers without requiring them for new discovery.
@@ -1925,6 +2041,98 @@ def discovery_tracker(store: ExecutionDatabase, attempt: RegistrationAttempt | N
     return tracker
 
 
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+
+# MARKDOWN ********************
+
+# ## 11. Bronze inventory records
+# - **Inputs:** Use the authorized case, exact relative paths and measured Bronze versions. Each path is a distinct filing.
+# - **Scope:** Use the direct interactive identity and existing storage permissions. Eligibility, discovery and technical receipts never grant access.
+# - **Readback:** Compare every typed inventory row and attachment edge by key. Stop on missing, extra or changed rows.
+# - **Limits:** A Bronze baseline is not source reconciliation. An empty edge projection does not prove there are no attachments.
+
+# CELL ********************
+
+# Use length-delimited UTF-8 fields, not ambiguous path concatenation, timestamps or run IDs.
+def bronze_reference(kind: str, *values: str) -> str:
+    """Derive a domain-specific opaque reference, not a transfer hash or an approval."""
+    digest = sha256()
+    for value in (kind, *values):
+        data = value.encode("utf-8")
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return kind + "-" + str(UUID(bytes=digest.digest()[:16]))
+
+
+# One row per filing, even when the same content appears at multiple paths.
+@dataclass(frozen=True, kw_only=True)
+class DocumentInventory:
+    CaseID: str
+    EvidenceCaptureID: str
+    OccurrenceID: str
+    DocumentID: str
+    DocumentVersionID: str
+    OriginalRelativePath: str
+    OriginalFileName: str | None
+    SourceRole: str
+    DocumentStatus: str
+    ContentHash: str
+    SizeBytes: int
+    FileFormat: str
+    ExpectedReader: str
+    RecordCategory: str
+    ArtifactType: str
+    Classification: str
+    Sensitivity: str
+    AccessScope: str
+    Provenance: str
+    IntakeReference: str
+    CapturedAt: datetime
+    CutoffAt: datetime
+    SourceModifiedAt: datetime | None
+    DocumentDate: date | None
+    EffectiveDate: date | None
+    ContractVersion: str
+
+
+# Both endpoints reference DocumentInventory inside the same case and capture.
+@dataclass(frozen=True, kw_only=True)
+class AttachmentHierarchy:
+    CaseID: str
+    EvidenceCaptureID: str
+    ChildOccurrenceID: str
+    ParentOccurrenceID: str
+    AttachmentID: str
+    RootOccurrenceID: str
+    Depth: int
+
+
+# Compare every stored value by key. Order is immaterial, but duplicate rows never match.
+def verify_inventory_pair(expected_documents, expected_edges, documents, attachments) -> None:
+    """Verify two independent typed reads, without implying any source or attachment coverage."""
+    for received, expected, kind, key in (
+        (documents, expected_documents, DocumentInventory, "OccurrenceID"),
+        (attachments, expected_edges, AttachmentHierarchy, "ChildOccurrenceID"),
+    ):
+        if type(received) is not tuple or len(received) != len(expected):
+            raise ValueError("Incomplete Bronze readback.")
+        remaining = {getattr(row, key): row for row in expected}
+        for row in received:
+            if type(row) is not kind or row != remaining.pop(getattr(row, key), None):
+                raise ValueError("Duplicate, changed or unexpected Bronze row.")
+            if ((kind is AttachmentHierarchy and type(row.Depth) is not int)
+                    or (kind is DocumentInventory and type(row.SizeBytes) is not int)):
+                raise ValueError("Invalid Bronze numeric type.")
+        if remaining:
+            raise ValueError("Missing Bronze rows.")
+
+
 # Call explicitly after loading the shared notebook; a reference run must not emit output.
 def shared_readiness() -> str:
     """Describe local definition readiness without invoking any host service."""
@@ -1935,7 +2143,7 @@ def shared_readiness() -> str:
                 "occurrence_chains", "scoped_receipt", "require_scoped_inventory", "allowed_cases",
                 "search_refinement_limit", "folder_status",
                 "trusted_registration_request", "confirm_validation_outcome", "ExecutionRun", "track_execution",
-                "ExecutionDatabase", "SqlExecutionTracker", "DiscoveryAttempt", "discovery_tracker",
+                "ExecutionDatabase", "SqlExecutionTracker", "DiscoveryAttempt", "InventoryAttempt", "discovery_tracker",
                 "operations_sql_target", "_fabric_metadata", "notebook_discovery_tracker")
     if (globals().get("CONTRACT_VERSION") != "1" or not globals().get("RUNTIME_LIBRARY")
             or not all(callable(globals().get(name)) for name in required)):

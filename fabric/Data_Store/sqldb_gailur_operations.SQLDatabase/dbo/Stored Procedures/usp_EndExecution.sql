@@ -27,7 +27,7 @@ BEGIN
                LOWER(CONVERT(NVARCHAR(36), CONVERT(UNIQUEIDENTIFIER, SUSER_SID())))
             OR DATALENGTH(@ExecutionRunID) <> 2 * LEN(@ExecutionRunID)
             OR DATALENGTH(@ActivityRef) <> 2 * LEN(@ActivityRef)
-            OR DATALENGTH(@AuthorizationRef) <> 2 * LEN(@AuthorizationRef)
+            OR (@AuthorizationRef IS NOT NULL AND DATALENGTH(@AuthorizationRef) <> 2 * LEN(@AuthorizationRef))
             OR DATALENGTH(@ReceiptRef) > 512 OR DATALENGTH(@ReceiptRef) <> 2 * LEN(@ReceiptRef)
             THROW 51011, 'Invalid outcome scope.', 1;
 
@@ -37,9 +37,22 @@ BEGIN
         FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
         WHERE ExecutionRunID = @ExecutionRunID AND PrincipalRef = @PrincipalRef
           AND ActivityRef = @ActivityRef AND AuthorizationRef IS NOT DISTINCT FROM @AuthorizationRef
-          AND StartedAt = @StartedAt;
+          AND StartedAt = @StartedAt
+          AND (@AuthorizationRef IS NOT NULL OR (ParentExecutionRunID IS NULL AND RetryOfExecutionRunID IS NULL
+               AND ReportRunID IS NULL AND SectionID IS NULL
+               AND (Stage = 'discovery' OR (Stage = 'inventory' AND Mode = 'interactive'))));
         IF @Previous IS NULL
             THROW 51012, 'Start not confirmed.', 1;
+
+        -- A failed pending attempt keeps its measured capture. Only a successful readback gets a receipt.
+        IF @Stage = 'inventory' AND @AuthorizationRef IS NULL AND
+            ((@Status <> 'Succeeded' AND (@BaselineCaptureID IS NOT NULL OR @ReceiptRef IS NOT NULL))
+             OR (@Status = 'Succeeded' AND (@BaselineCaptureID IS NULL OR @ReceiptRef IS NULL
+                 OR (@Capture IS NOT NULL AND @Capture COLLATE Latin1_General_100_BIN2 <> @BaselineCaptureID)
+                 OR @BaselineCaptureID = @ExecutionRunID OR @ReceiptRef = @ExecutionRunID
+                 OR DATALENGTH(@ReceiptRef) <> 90 OR LEFT(@ReceiptRef, 9) COLLATE Latin1_General_100_BIN2 <> N'readback-'
+                 OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(@ReceiptRef, 10, 36)) IS NULL)))
+            THROW 51027, 'Invalid supervised inventory outcome.', 1;
 
         -- Only the successful Bronze writer resolves a previously unknown inventory capture.
         IF @BaselineCaptureID IS NOT NULL AND
@@ -47,7 +60,7 @@ BEGIN
              OR DATALENGTH(@BaselineCaptureID) <> 86
              OR LEFT(@BaselineCaptureID, 7) COLLATE Latin1_General_100_BIN2 <> N'bronze-'
              OR TRY_CONVERT(UNIQUEIDENTIFIER, SUBSTRING(@BaselineCaptureID, 8, 36)) IS NULL
-             OR (@Previous = 'Running' AND @Capture IS NOT NULL)
+             OR (@Previous = 'Running' AND @AuthorizationRef IS NOT NULL AND @Capture IS NOT NULL)
              OR (@Previous <> 'Running' AND @Capture COLLATE Latin1_General_100_BIN2 IS DISTINCT FROM @BaselineCaptureID))
             THROW 51019, 'Invalid inventory capture.', 1;
 
@@ -62,6 +75,22 @@ BEGIN
 
         IF @Previous = 'Running'
         BEGIN
+            -- A read-only replay never reserves a write. Require the exact earlier committed result.
+            IF @Stage = 'inventory' AND @AuthorizationRef IS NULL AND @Status = 'Succeeded'
+                AND @Capture IS NULL AND NOT EXISTS
+                (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
+                 WHERE ExecutionRunID <> @ExecutionRunID AND Stage = 'inventory' AND Mode = 'interactive'
+                   AND PrincipalRef = @PrincipalRef AND AuthorizationRef IS NULL
+                   AND EvidenceCaptureID = @BaselineCaptureID AND ReceiptRef = @ReceiptRef
+                   AND Status = 'Succeeded' AND OutcomeCode = 'VALIDATED' AND EndedAt <= @StartedAt)
+                THROW 51031, 'Committed inventory replay not found.', 1;
+            -- Recheck conflicts at commit, not just during the notebook's earlier history lookup.
+            IF @Stage = 'inventory' AND @BaselineCaptureID IS NOT NULL AND EXISTS
+                (SELECT 1 FROM dbo.ExecutionRuns WITH (UPDLOCK, HOLDLOCK)
+                 WHERE Stage = 'inventory' AND EvidenceCaptureID = @BaselineCaptureID AND ExecutionRunID <> @ExecutionRunID
+                   AND (PrincipalRef <> @PrincipalRef OR AuthorizationRef IS DISTINCT FROM @AuthorizationRef
+                        OR Status <> 'Succeeded' OR ReceiptRef IS DISTINCT FROM @ReceiptRef))
+                THROW 51028, 'Conflicting inventory history.', 1;
             IF EXISTS (SELECT 1 FROM dbo.ExecutionLog WITH (HOLDLOCK) WHERE ExecutionRunID = @ExecutionRunID)
                 THROW 51013, 'Unexpected existing error.', 1;
             SET @EndedAt = SYSUTCDATETIME();
