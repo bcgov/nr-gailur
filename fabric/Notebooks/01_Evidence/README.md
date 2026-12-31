@@ -27,7 +27,7 @@ The notebook uses Python's built-in readers for nested MIME messages and interna
 | Reader | What it inventories | What still needs review |
 | --- | --- | --- |
 | `olefile==0.47` | Unicode Outlook `IPM.Note` files with by-value attachments, including standalone nested MSG files, and supported Office Package and Ole10Native payloads | Embedded Outlook storage has no standalone file bytes. It and its descendants remain flagged rather than receiving invented hashes or incorrect parent links. Other message classes and unsupported binary structures also require review. |
-| `pypdf==6.10.2` | Reachable PDF file specifications with classic cross-references and raw or single Flate streams. Multiple links to one specification count once. | Encrypted files, compressed cross-references and unsupported stream filters remain flagged. This does not extract page text. |
+| `pypdf==7.4.2` | Reachable PDF file specifications with classic cross-references and raw or single Flate streams. Multiple links to one specification count once. | Encrypted files, compressed cross-references and unsupported stream filters remain flagged. This does not extract page text. |
 
 Use Python 3.11 or later. The optional readers run as child processes with a shared ten-second deadline per original. Check the actual runtime with synthetic fixtures before using live files. Missing or incompatible readers, parser errors, timeouts and resource limits leave explicit gaps. Inspection limits are 8 MiB per original, 4 MiB per part, 16 MiB of decoded parts per original, four levels and 128 parts. Larger originals still receive a checksum.
 
