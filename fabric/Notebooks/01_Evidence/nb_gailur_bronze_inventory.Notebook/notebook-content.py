@@ -1034,6 +1034,9 @@ def discover_attachments(root, data):
 
 # ## Measure, compare and save
 # - **Checks:** Compare two scoped listings against an independent mount walk. Recheck file identity, size and modification time at the cutoff. Stop on incomplete enumeration, access changes or uncertain state.
+# - **File time:** `SourceModifiedAt` is the UTC listing time (positive Unix milliseconds, or seconds matching the mounted second). If omitted, use the required mount time to microseconds.
+# - **Precision:** Require matching milliseconds unless one time is exactly on a whole second. Then require the same second. Neither time may exceed the run start. Both listings and the mounted nanoseconds must stay unchanged.
+# - **Time conflict:** A cached mount may be stale. Keep originals frozen and confirm the listing and mount agree before retrying a confirmed no-write failure.
 # - **Writes:** Confirm the measured capture in SQL before appending any rows. Append versions, links and then membership. Verify independently before marking the technical attempt successful. Exact replay adds no rows.
 # - **Recovery:** Only a confirmed local no-write failure allows the next case. Stop for interrupted tracking or uncertain writes. Never retry automatically or erase history.
 
@@ -1055,8 +1058,19 @@ class _InventoryStop(RuntimeError):
     """A controlled stop reason without service diagnostics or case details."""
 
 
-# Compare the mounted version even if the directory service omitted its modification time.
-def mounted_version(info, size, millis, cutoff_ns):
+# Prefer the service timestamp for replay; use the mount only when no time was listed.
+def _source_time_ns(listed, mounted_ns):
+    """Normalize a validated positive Unix time without guessing units from its digit count."""
+    if listed is None:
+        return mounted_ns
+    # A positive integer cannot match the same mounted second as both seconds and milliseconds.
+    if listed == mounted_ns // 1_000_000_000:
+        return listed * 1_000_000_000
+    return listed * 1_000_000
+
+
+# Reconcile precision across sources, never between successive reads of the same source.
+def mounted_version(info, size, listed, cutoff_ns):
     """Require a regular file, exact length and a usable pre-cutoff UTC modification time."""
     if not S_ISREG(info.st_mode):
         raise ValueError('Unexpected Bronze file.')
@@ -1065,15 +1079,18 @@ def mounted_version(info, size, millis, cutoff_ns):
     ns = getattr(info, 'st_mtime_ns', None)
     if type(ns) is not int or ns <= 0:
         raise _LocalFileChange('File modification time unavailable')
-    if ns > cutoff_ns or (millis is not None and millis * 1000000 > cutoff_ns):
+    source_ns = _source_time_ns(listed, ns)
+    if ns > cutoff_ns or source_ns > cutoff_ns:
         raise _LocalFileChange('File newer than the cutoff')
-    if millis is not None and ns // 1000000 != millis:
+    # Only an exact whole-second value permits truncating the other clock to seconds.
+    precision = 1_000_000_000 if ns % 1_000_000_000 == 0 or source_ns % 1_000_000_000 == 0 else 1_000_000
+    if ns // precision != source_ns // precision:
         raise _LocalFileChange('Listing and mount times differ')
     return ns
 
 
 # Hash the actual mounted file, not a listing, preview, re-encoded string or Spark binary column.
-def bronze_digest(path, size, millis, cutoff_ns, active):
+def bronze_digest(path, size, listed, cutoff_ns, active):
     """Stream every hash. Buffer only one bounded inspection input, never a whole case."""
     location = '/lakehouse/default/' + path
     active()
@@ -1084,7 +1101,7 @@ def bronze_digest(path, size, millis, cutoff_ns, active):
     remaining = size
     with open(location, 'rb') as stream:
         before = os.fstat(stream.fileno())
-        ns = mounted_version(before, size, millis, cutoff_ns)
+        ns = mounted_version(before, size, listed, cutoff_ns)
         while True:
             active()
             limit = min(1024 * 1024, remaining + 1)
@@ -1098,7 +1115,7 @@ def bronze_digest(path, size, millis, cutoff_ns, active):
                 inspection.extend(chunk)
             remaining -= len(chunk)
         after = os.stat(location)
-        if not os.path.samestat(before, after) or mounted_version(after, size, millis, cutoff_ns) != ns:
+        if not os.path.samestat(before, after) or mounted_version(after, size, listed, cutoff_ns) != ns:
             raise _LocalFileChange('File changed while reading')
         if remaining:
             raise ValueError('Incomplete Bronze stream.')
@@ -1280,6 +1297,14 @@ def persist_originals(case_id, context, selection):
             raise PermissionError('Pilot selection changed.')
         active()
 
+    # Validate both raw listings before comparing them: Python equates some floats and ints.
+    def listing():
+        """Keep the exact service values and distinguish omitted times from invalid ones."""
+        files, folders = list_originals(utils, root, attempt, active=lambda: check('list'))
+        if any(stamp is not None and (type(stamp) is not int or stamp <= 0) for _, stamp in files.values()):
+            raise ValueError('Invalid modification time.')
+        return files, folders
+
     local_reason = None
     stop_reason = 'Originals or table checks failed'
     try:
@@ -1287,16 +1312,15 @@ def persist_originals(case_id, context, selection):
         check_shortcuts(context, root, utils, active, destinations=_LOCATIONS)
         history = read_history(session, targets, case_id, check)
         stop_reason = 'Originals could not be measured safely'
-        files, folders = list_originals(utils, root, attempt, active=lambda: check('list'))
+        files, folders = listing()
         measured, mounted, gaps = [], {}, {}
-        cutoff_ns = int(start.started_at.timestamp()) * 1000000000 + start.started_at.microsecond * 1000
-        for path, (size, millis) in sorted(files.items()):
-            if millis is not None and (type(millis) is not int or millis < 0):
-                raise ValueError('Invalid modification time.')
+        elapsed = start.started_at - datetime(1970, 1, 1, tzinfo=timezone.utc)
+        cutoff_ns = (elapsed.days * 86400 + elapsed.seconds) * 1_000_000_000 + elapsed.microseconds * 1000
+        for path, (size, listed) in sorted(files.items()):
             check('open')
-            digest, mounted[path], payload = bronze_digest(path, size, millis, cutoff_ns, active)
-            ns = mounted[path].st_mtime_ns if millis is None else millis * 1000000
-            modified = datetime.fromtimestamp(ns // 1000000000, timezone.utc).replace(microsecond=ns // 1000 % 1000000)
+            digest, mounted[path], payload = bronze_digest(path, size, listed, cutoff_ns, active)
+            ns = _source_time_ns(listed, mounted[path].st_mtime_ns)
+            modified = datetime.fromtimestamp(ns // 1_000_000_000, timezone.utc).replace(microsecond=ns // 1000 % 1_000_000)
             relative = path[len(root)+1:]
             name = relative.rsplit("/", 1)[-1]
             fmt = name.rpartition(".")[2].lower() if "." in name else ""
@@ -1307,7 +1331,7 @@ def persist_originals(case_id, context, selection):
             measured.extend(filings)
             gaps.update(issues)
         check_shortcuts(context, root, utils, active, destinations=_LOCATIONS)
-        if list_originals(utils, root, attempt, active=lambda: check('list')) != (files, folders):
+        if listing() != (files, folders):
             raise _LocalFileChange('Originals changed during the scan')
         verify_mounted_tree(root, files, folders, check)
         for path, before in mounted.items():
