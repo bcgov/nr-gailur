@@ -556,15 +556,450 @@ def persist_capture(session, targets, history, changes, key, stamp, receipt, vie
 # MARKDOWN ********************
 
 # ## Inspect embedded and nested parts
+# - **Scope:** Attachment inventory only. No installation, message body extraction, external lookups or active content. Verify the approved runtime with synthetic files before use.
 # - **Email:** Inspect MIME attachments and nested messages using their original decoded bytes. Retain native part IDs, immediate parents, outer root, depth and each part's own name when known.
+# - **Outlook:** Inspect Unicode IPM.Note by-value streams, including standalone MSG files inside another message. Embedded message storage has no original standalone file bytes. Hold it and its descendants; never export or flatten it.
+# - **PDF:** Inspect reachable file specifications, not page text. Classic references and raw or single Flate streams only. Encrypted, malformed or unexamined items require review.
 # - **Word and Excel:** Follow internal package and object relationships in DOCX and XLSX. Keep each referenced member separately, even when two references point to the same bytes. Never follow external links or run macros.
+# - **Office objects:** Inspect only direct Package and embedded Ole10Native streams in Office objects. Unlinked binary parts, other streams and linked objects require review.
 # - **Limits:** Stream SHA-256 for every original. Inspect at most 8 MiB per original, 4 MiB per part and 16 MiB of parts per root, up to four levels and 128 parts. Keep only metadata and controlled gaps.
 # - **Office limits:** At most 1,024 ZIP members, 2,048 relationships and 16 MiB inflated per package. Unmatched embedded members are partial observations. Invalid or missing relationships are gaps.
-# - **Coverage:** PDF, OLE and Outlook MSG interiors are not examined. Retain the measured container and report incomplete coverage. An unreadable, unsupported or oversized item is never proof of zero attachments.
+# - **Optional readers:** Use Python 3.11 or newer with child processes, `pypdf==6.10.2` for PDF and `olefile==0.47` for compound files. Readers share a ten-second deadline per original. Missing readers and timeouts leave gaps.
+# - **Reruns:** Newly discovered parts or changed coverage can create a capture without changing originals. If a previously measured child disappears or changes under identical parent bytes, no new capture is saved for that case. Check the readers before retrying.
+# - **Review:** Keep system, temporary, empty, oversized and unknown files for restricted review. Resolve linked records separately through the custodian. Do not infer missing content, delete originals or mark evidence complete.
+
+# CELL ********************
+
+# Only this fixed program runs in the separate reader process.
+_CONTAINER_SOURCE = r'''"""Inspect one bounded PDF, MSG or Office object for original attachment bytes.
+
+The parent supplies the format and input, part, count and total limits as arguments,
+the container on stdin and a process deadline. Return JSON via stdout: a list of
+(native ID, optional name, base64 bytes) records and a list of coverage gaps.
+No document path, URI or action is followed. This authorizes no writes or processing.
+The parent treats failure or timeout as incomplete; retry only with the same input
+and bounded settings. A successful read does not prove complete coverage.
+"""
+
+import base64
+import json
+import logging
+import re
+import struct
+import sys
+import zlib
+from hashlib import sha256
+from io import BytesIO
+
+
+class _UnsupportedXref(Exception):
+    """Compressed cross references require a separate decompression budget."""
+
+
+# Only inspect MS-OXMSG attachment metadata and original by-value binary streams.
+def inspect_msg(raw, part_limit, count_limit, total_limit):
+    """Observe a strict Unicode IPM.Note subset, never synthesize bytes for an embedded storage."""
+    import olefile
+
+    if olefile.__version__ != "0.47" or not raw.startswith(olefile.MAGIC):
+        return [], ["UNSUPPORTED_MSG"]
+    parts, gaps = [], set()
+    with olefile.OleFileIO(BytesIO(raw), raise_defects=olefile.DEFECT_UNSURE) as storage:
+        if len(storage.direntries) > 1024:
+            return [], ["OLE_DIRECTORY_LIMIT"]
+        streams = {tuple(p) for p in storage.listdir()}
+        folders = {tuple(p) for p in storage.listdir(streams=False, storages=True)}
+        if any(p[-1].casefold() in ("encryptedpackage", "encryptioninfo") for p in streams):
+            return [], ["ENCRYPTED"]
+        metadata_left = 512 * 1024
+
+        # Olefile materializes a stream at open time, so validate size before opening.
+        def read(path, limit, *, metadata=True):
+            """Read one exact internal stream, never a link or a filesystem path."""
+            nonlocal metadata_left
+            if path not in streams:
+                raise ValueError("Missing message property.")
+            size = storage.get_size(list(path))
+            if size > min(limit, len(raw)) or (metadata and size > metadata_left):
+                raise OverflowError
+            if metadata:
+                metadata_left -= size
+            with storage.openstream(list(path)) as stream:
+                data = stream.read(size + 1)
+            if len(data) != size:
+                raise ValueError("Truncated message property.")
+            return data
+
+        # A root header has two counters and two counts; attachment headers are reserved bytes.
+        def properties(folder, header):
+            """Reject ambiguous tags and malformed fixed-width property records."""
+            data = read(folder + ("__properties_version1.0",), 65536)
+            if len(data) < header or (len(data) - header) % 16:
+                raise ValueError("Invalid message property table.")
+            values = {}
+            for tag, _, value in struct.iter_unpack("<II8s", data[header:]):
+                if tag in values:
+                    raise ValueError("Duplicate message property.")
+                # PtypBoolean occupies two bytes. Other fields used here are 32-bit values or lengths.
+                width = 2 if tag & 0xFFFF == 0x000B else 4
+                values[tag] = int.from_bytes(value[:width], "little")
+            return data[:header], values
+
+        # A string property counts the terminating Unicode null, omitted from the native stream.
+        def text(folder, values, tag):
+            """Decode only validated Unicode metadata, not ANSI text with guessed encoding."""
+            data = read(folder + (f"__substg1.0_{tag:08X}",), 2048)
+            if len(data) + 2 != values.get(tag) or b"\0\0" == data[-2:]:
+                raise ValueError("Invalid Unicode message property.")
+            return data.decode("utf-16-le")
+
+        try:
+            header, values = properties((), 32)
+            message_class = text((), values, 0x001A001F)
+        except (ValueError, OverflowError):
+            return [], ["UNSUPPORTED_MSG"]
+        if message_class != "IPM.Note":
+            return [], ["ENCRYPTED" if "SMIME" in message_class.upper() else "UNSUPPORTED_MSG"]
+        if (not all(("__nameid_version1.0", "__substg1.0_" + tag) in streams
+                    for tag in ("00020102", "00030102", "00040102"))
+                or not values.get(0x340D0003, 0) & 0x40000 or 0x0E070003 not in values):
+            gaps.add("MSG_METADATA_INCOMPLETE")
+        attachments = sorted(p for p in folders if len(p) == 1 and re.fullmatch(r"__attach_version1\.0_#[0-9A-F]{8}", p[0]))
+        # Attachment Count follows Recipient Count, not the Next Attachment ID at offset 12.
+        count = struct.unpack_from("<I", header, 20)[0]
+        if (count != len(attachments) or values.get(0x0E1B000B, bool(count)) != bool(count)
+                or (0x0E070003 in values and bool(values[0x0E070003] & 0x10) != bool(count))
+                or any(p[0].lower().startswith("__attach") and p[:1] not in attachments for p in streams | folders)):
+            gaps.add("MSG_ATTACHMENT_MISMATCH")
+        if len(attachments) > count_limit:
+            gaps.add("PART_COUNT_LIMIT")
+        for folder in attachments[:count_limit]:
+            try:
+                _, props = properties(folder, 8)
+                method = props.get(0x37050003)
+                if props.get(0x0E210003) != int(folder[0][-8:], 16):
+                    gaps.add("MSG_ATTACHMENT_MISMATCH")
+                binary = folder + ("__substg1.0_37010102",)
+                obj = folder + ("__substg1.0_3701000D",)
+                if ((binary in streams or 0x37010102 in props) and method != 1
+                        or obj in folders and method not in (5, 6)):
+                    gaps.add("MSG_ATTACHMENT_MISMATCH")
+                if method in (2, 3, 4, 7):
+                    gaps.add("EXTERNAL_REFERENCE")
+                    continue
+                if method == 5:
+                    # Storage has no standalone MSG octets. Do not flatten descendants onto this parent.
+                    gaps.add("NESTED_MSG_STORAGE")
+                    if obj not in folders or props.get(0x3701000D) != 0xFFFFFFFF:
+                        gaps.add("MSG_ATTACHMENT_MISMATCH")
+                    if obj not in folders:
+                        continue
+                    children = sum(len(p) == 3 and p[:2] == obj and p[2].startswith("__attach") for p in folders)
+                    if children:
+                        gaps.add("NESTED_MSG_CONTENT_UNRESOLVED")
+                    nested, _ = properties(obj, 24)
+                    nested_count = struct.unpack_from("<I", nested, 20)[0]
+                    if nested_count != children:
+                        gaps.add("MSG_ATTACHMENT_MISMATCH")
+                    if nested_count:
+                        gaps.add("NESTED_MSG_CONTENT_UNRESOLVED")
+                    continue
+                if method != 1:
+                    gaps.add("UNEXAMINED_OLE" if method == 6 else "UNSUPPORTED_MSG_METHOD")
+                    continue
+                if (binary not in streams or obj in folders or obj in streams or 0x3701000D in props
+                        or storage.get_size(list(binary)) != props.get(0x37010102)):
+                    gaps.add("MSG_ATTACHMENT_MISMATCH")
+                    continue
+                if 0x37020102 in props:
+                    gaps.add("UNSUPPORTED_MSG_ENCODING")
+                    continue
+                name = None
+                for tag in (0x3707001F, 0x3704001F):
+                    if folder + (f"__substg1.0_{tag:08X}",) in streams and tag not in props:
+                        gaps.add("INVALID_PART_NAME")
+                    if tag in props:
+                        try:
+                            name = text(folder, props, tag) or None
+                        except ValueError:
+                            gaps.add("INVALID_PART_NAME")
+                        break
+                else:
+                    if any(t in props for t in (0x3707001E, 0x3704001E)):
+                        gaps.add("INVALID_PART_NAME")
+                data = read(binary, min(part_limit, total_limit), metadata=False)
+                total_limit -= len(data)
+                parts.append(("msg:" + folder[0].split("#")[1], name, base64.b64encode(data).decode("ascii")))
+            except OverflowError:
+                gaps.add("MSG_SIZE_LIMIT")
+                # A rejected stream spent no payload budget. Later slots still share all limits.
+            except (ValueError, OSError, struct.error):
+                gaps.add("MSG_ATTACHMENT_MISMATCH")
+    return parts, sorted(gaps)
+
+
+# An Ole10Native label can be a filename; the following source and temporary paths never are.
+def _native_package(data):
+    """Accept only the bounded, embedded form of the classic Packager record, never links."""
+    length, flags = struct.unpack_from("<IH", data)
+    if length != len(data) - 4 or flags != 2:
+        raise ValueError("Unknown native package layout.")
+    end = data.index(b"\0", 6, 1031)
+    label = data[6:end].decode("ascii") or None
+    source_end = data.index(b"\0", end + 1, end + 4098)
+    temp_length = struct.unpack_from("<I", data, source_end + 5)[0]
+    temp_end = data.index(b"\0", source_end + 9, source_end + 4106)
+    if temp_length != temp_end - source_end - 8:
+        raise ValueError("Invalid package path length.")
+    size = struct.unpack_from("<I", data, temp_end + 1)[0]
+    if size != len(data) - temp_end - 5:
+        raise ValueError("Invalid package payload length.")
+    return label, data[temp_end + 5:]
+
+
+# Office package streams and Outlook message storages require different readers.
+def inspect_office_object(raw, part_limit, count_limit, total_limit):
+    """Observe original Package/Ole10Native payloads, not arbitrary storage or presentation streams."""
+    import olefile
+
+    if olefile.__version__ != "0.47":
+        return [], ["OLE_READER_UNAVAILABLE"]
+    if not raw.startswith(olefile.MAGIC):
+        return [], ["UNEXAMINED_OLE"]
+    parts, gaps = [], []
+    with olefile.OleFileIO(BytesIO(raw), raise_defects=olefile.DEFECT_UNSURE) as storage:
+        if len(storage.direntries) > 256:
+            return [], ["OLE_DIRECTORY_LIMIT"]
+        streams = storage.listdir()
+        if any(p[-1].casefold() in ("encryptedpackage", "encryptioninfo") for p in streams):
+            return [], ["ENCRYPTED"]
+        if any(p[0].startswith(("__properties_version1.0", "__attach_version1.0_")) for p in streams):
+            return [], ["UNSUPPORTED_MSG"]
+        for path in streams:
+            if path not in (["Package"], ["\x01Ole10Native"]):
+                gaps.append("UNEXAMINED_OLE_STREAM")
+                continue
+            if len(parts) >= count_limit:
+                return parts, gaps + ["PART_COUNT_LIMIT"]
+            size = storage.get_size(path)
+            if size > min(part_limit, total_limit, len(raw)):
+                return parts, gaps + ["OLE_SIZE_LIMIT"]
+            with storage.openstream(path) as stream:
+                data = stream.read(size + 1)
+            if len(data) != size:
+                raise ValueError("Truncated compound stream.")
+            if path == ["Package"]:
+                key, name = "ole:Package", None
+            else:
+                key = "ole:Ole10Native"
+                name, data = _native_package(data)
+            total_limit -= size
+            parts.append((key, name, base64.b64encode(data).decode("ascii")))
+    if not parts:
+        gaps.append("UNEXAMINED_OLE")
+    return parts, gaps
+
+
+# Only accept streams whose exact decoded length can be bounded before allocation.
+def _payload(stream, limit):
+    """Read raw or single Flate streams; reject predictors, external streams and truncation."""
+    from pypdf.generic import StreamObject
+
+    if (not isinstance(stream, StreamObject) or stream.get("/Type") not in (None, "/EmbeddedFile")
+            or "/F" in stream or "/DecodeParms" in stream):
+        raise ValueError("Unsupported embedded stream.")
+    if "/Filter" not in stream:
+        data = stream.get_data()
+    elif stream["/Filter"] == "/FlateDecode":
+        # pypdf's get_data() decompresses the entire stream before returning.
+        decoder = zlib.decompressobj()
+        data = decoder.decompress(stream._data, limit + 1)
+        if len(data) <= limit and (not decoder.eof or decoder.unused_data):
+            raise ValueError("Incomplete embedded stream.")
+    else:
+        raise ValueError("Unsupported filter.")
+    if len(data) > limit:
+        raise OverflowError
+    if "/Params" in stream:
+        params = stream["/Params"]
+        if not isinstance(params, dict) or params.get("/Size", len(data)) != len(data):
+            raise ValueError("Embedded size mismatch.")
+    return data
+
+
+# Only /EmbeddedFiles name trees require file specifications; named destinations are unrelated.
+def _file_tree(tree):
+    """Reject dangling file references, cyclic kids or ambiguous name pairs."""
+    from pypdf.generic import ByteStringObject, TextStringObject
+
+    pending, seen = [tree], set()
+    remaining = 4096
+    while pending:
+        node = pending.pop().get_object()
+        if not isinstance(node, dict) or id(node) in seen or ("/Names" in node) == ("/Kids" in node):
+            return False
+        seen.add(id(node))
+        values = node["/Kids"] if "/Kids" in node else node["/Names"]
+        if not isinstance(values, list) or len(values) > remaining:
+            return False
+        remaining -= len(values)
+        if "/Kids" in node:
+            pending.extend(values)
+        elif (len(values) % 2 or any(not isinstance(k.get_object(), (TextStringObject, ByteStringObject))
+                                    for k in values[::2])
+              or any(not isinstance(v.get_object(), dict) or "/EF" not in v.get_object() for v in values[1::2])):
+            return False
+    return True
+
+
+# Visit the object graph, not just the shallow catalog name list; annotations and AF also link files.
+def inspect_pdf(raw, part_limit, count_limit, total_limit):
+    """Return byte-exact embedded streams and controlled gaps; never inspect page contents as files."""
+    from pypdf import PdfReader, __version__
+    from pypdf.generic import IndirectObject, StreamObject, TextStringObject
+
+    parts, gaps = [], []
+    if __version__ != "6.10.2":
+        return [], ["UNEXAMINED_PDF"]
+    if not raw.startswith(b"%PDF-") or not raw.rstrip().endswith(b"%%EOF"):
+        return [], ["PARSE_FAILED"]
+
+    class ClassicReader(PdfReader):
+        # pypdf otherwise inflates compressed metadata before the adapter can bound it.
+        def _read_pdf15_xref_stream(self, stream):
+            """Reject compressed or hybrid references before any stream decode."""
+            raise _UnsupportedXref
+
+    try:
+        reader = ClassicReader(BytesIO(raw), strict=True, root_object_recovery_limit=0)
+    except _UnsupportedXref:
+        return [], ["UNEXAMINED_PDF_XREF"]
+    if reader.is_encrypted:
+        return [], ["ENCRYPTED"]
+    if sum(map(len, reader.xref.values())) + len(reader.xref_objStm) > 4096:
+        return [], ["PDF_OBJECT_LIMIT"]
+    root = reader.root_object
+    if ("/Pages" not in root or root["/Pages"].get("/Type") != "/Pages"
+            or not isinstance(root["/Pages"].get("/Kids"), list)):
+        return [], ["PARSE_FAILED"]
+    pending = [(root, 0, ("root",))]
+    visited, streams, claimed = set(), set(), set()
+    budget = 32768
+    while pending:
+        raw_obj, depth, location = pending.pop()
+        budget -= 1
+        if budget < 0 or depth > 48:
+            gaps.append("PDF_OBJECT_LIMIT")
+            break
+        obj = raw_obj.get_object() if isinstance(raw_obj, IndirectObject) else raw_obj
+        if not isinstance(obj, (dict, list)):
+            continue
+        # One filespec may be reachable through a name tree, associated files and annotations.
+        # Visit it once, not once per link. Never deduplicate distinct specs by stream or filename.
+        ref = getattr(obj, "indirect_reference", None)
+        if ref is not None:
+            location = (ref.idnum, ref.generation)
+        identity = location if ref is not None else id(obj)
+        if identity in visited:
+            continue
+        visited.add(identity)
+        if isinstance(obj, dict) and "/EF" in obj:
+            ef = obj["/EF"]
+            if (obj.get("/Type") not in (None, "/Filespec") or isinstance(obj, StreamObject)
+                    or not isinstance(ef, dict) or isinstance(ef, StreamObject) or not 1 <= len(ef) <= 5):
+                gaps.append("UNRESOLVED_PDF_FILE")
+                continue
+            # Direct specs have no object number. Bind them to their structural location
+            # within the nearest indirect parent, without exposing document-defined keys.
+            key = (f"{ref.idnum}:{ref.generation}" if ref is not None else
+                   "direct:" + sha256(json.dumps(location).encode("ascii")).hexdigest())
+            aliases = set()
+            for field in sorted(ef):
+                if field not in ("/F", "/UF", "/DOS", "/Mac", "/Unix"):
+                    gaps.append("UNRESOLVED_PDF_FILE")
+                    continue
+                stream = ef[field]
+                if id(stream) in aliases:
+                    continue
+                if aliases:
+                    gaps.append("UNRESOLVED_PDF_FILE")
+                aliases.add(id(stream))
+                if len(parts) >= count_limit:
+                    return parts, gaps + ["PART_COUNT_LIMIT"]
+                try:
+                    data = _payload(stream, min(part_limit, total_limit))
+                except OverflowError:
+                    return parts, gaps + ["PART_SIZE_LIMIT" if part_limit <= total_limit else "TOTAL_SIZE_LIMIT"]
+                except (ValueError, zlib.error):
+                    gaps.append("UNRESOLVED_PDF_STREAM")
+                    continue
+                claimed.add(id(stream))
+                total_limit -= len(data)
+                name = next((obj[k] for k in ("/UF", field, "/F") if k in obj), None)
+                if name is not None and (not isinstance(name, TextStringObject) or len(name) > 1024):
+                    gaps.append("INVALID_PART_NAME")
+                    name = None
+                parts.append((f"pdf:{key}:{field[1:]}", name or None, base64.b64encode(data).decode("ascii")))
+            continue
+        if len(obj) + len(pending) > budget:
+            gaps.append("PDF_OBJECT_LIMIT")
+            break
+        if isinstance(obj, list):
+            pending.extend((obj[i], depth + 1, location + (i,)) for i in reversed(range(len(obj))))
+            continue
+        if obj.get("/Type") == "/EmbeddedFile":
+            streams.add(id(obj))
+        if obj.get("/S") in ("/URI", "/GoToR", "/Launch", "/SubmitForm", "/ImportData"):
+            gaps.append("EXTERNAL_REFERENCE")
+        if obj.get("/S") == "/JavaScript" or "/JS" in obj:
+            gaps.append("UNEXAMINED_ACTIVE_OR_EMBEDDED_PART")
+        if obj.get("/Type") == "/Filespec" or (obj.get("/Subtype") == "/FileAttachment"
+                and ("/FS" not in obj or not isinstance(obj["/FS"], dict) or "/EF" not in obj["/FS"])):
+            gaps.append("UNRESOLVED_PDF_FILE")
+        if "/AF" in obj:
+            associated = obj["/AF"]
+            if (not isinstance(associated, list) or len(associated) > budget
+                    or any(not isinstance(v.get_object(), dict) or "/EF" not in v.get_object() for v in associated)):
+                gaps.append("UNRESOLVED_PDF_FILE")
+        if "/EmbeddedFiles" in obj and not _file_tree(obj["/EmbeddedFiles"]):
+            gaps.append("UNRESOLVED_PDF_TREE")
+        for key in sorted(obj, reverse=True):
+            pending.append((obj.raw_get(key), depth + 1, location + (key,)))
+    if streams - claimed:
+        gaps.append("UNRESOLVED_PDF_STREAM")
+    return parts, gaps
+
+
+# The adapter owns the deadline, argument values and private pipes, never a document.
+if __name__ == "__main__":
+    # A parser recovery warning is incomplete coverage, but its contents are private.
+    logging.basicConfig(format="%(levelname)s", force=True)
+    try:
+        reader = {"pdf": inspect_pdf, "ole": inspect_office_object, "msg": inspect_msg}[sys.argv[1]]
+        limit, part, count, total = map(int, sys.argv[2:])
+        data = sys.stdin.buffer.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Oversize input.")
+        result = reader(data, part, count, total)
+    except ImportError:
+        result = [], ["READER_UNAVAILABLE"]
+    sys.stdout.buffer.write(json.dumps(result, separators=(",", ":")).encode("ascii"))
+'''
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
 
 # CELL ********************
 
 import posixpath
+import subprocess
+import sys
+from importlib.util import find_spec
+from time import monotonic
 from xml.etree import ElementTree as ET
 import re
 from base64 import b64decode
@@ -588,6 +1023,7 @@ MAX_ENTITIES = 256
 MAX_MEMBERS = 1024
 MAX_XML = 512 * 1024
 MAX_RELATIONS = 2048
+PARSER_SECONDS = 10
 OLE = bytes.fromhex("D0CF11E0A1B11AE1")
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 OFFICE_NS = ("http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
@@ -596,6 +1032,50 @@ OFFICE_NS = ("http://schemas.openxmlformats.org/officeDocument/2006/relationship
 
 class _Limit(Exception):
     """Stop before allocating more decoded content or parser objects."""
+
+
+# The worker receives only bounded bytes on stdin. Never place evidence or a name on the command line.
+def _isolated_parts(fmt, data, hold, deadline, count, remaining):
+    """Use only the built-in reader source and local optional libraries; hold on timeout or absence."""
+    unavailable = {"pdf": "UNEXAMINED_PDF", "msg": "UNSUPPORTED_MSG", "ole": "UNEXAMINED_OLE"}[fmt]
+    if find_spec("pypdf" if fmt == "pdf" else "olefile") is None:
+        hold(unavailable)
+        return
+    if fmt == "msg" and not data.startswith(OLE):
+        hold("UNSUPPORTED_MSG")
+        return
+    if fmt == "pdf" and (not data.startswith(b"%PDF-") or not data.rstrip().endswith(b"%%EOF")):
+        hold("PARSE_FAILED")
+        return
+    timeout = deadline - monotonic()
+    if timeout <= 0:
+        raise _Limit("PARSER_TIMEOUT")
+    try:
+        run = subprocess.run([sys.executable, "-B", "-P", "-c", _CONTAINER_SOURCE, fmt, str(MAX_ROOT),
+                              str(MAX_PART), str(count), str(remaining)], input=data, capture_output=True,
+                             timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise _Limit("PARSER_TIMEOUT") from None
+    except OSError:
+        hold(unavailable)
+        return
+    if run.returncode or run.stderr:
+        hold("PARSE_FAILED")
+        return
+    parts, gaps = json.loads(run.stdout)
+    for code in gaps:
+        hold(unavailable if code == "READER_UNAVAILABLE" else code)
+    for part, name, encoded in parts:
+        payload = b64decode(encoded, validate=True)
+        kind = "application/octet-stream"
+        if part == "ole:Package" and payload.startswith(b"PK\x03\x04"):
+            if payload.count(b"PK\x01\x02") > MAX_MEMBERS:
+                raise _Limit("MEMBER_LIMIT")
+            with ZipFile(BytesIO(payload)) as archive:
+                members = archive.namelist()
+                if ("word/document.xml" in members) != ("xl/workbook.xml" in members):
+                    kind = "docx" if "word/document.xml" in members else "xlsx"
+        yield part, name, kind, payload
 
 
 # Bound structured header parsing separately from the encoded message size.
@@ -903,6 +1383,9 @@ def _office_parts(data, fmt, hold):
                 yield f"zip:{number}", None, _member_type(entry.filename, payload, None), payload
             elif entry.filename.lower().endswith(".bin"):
                 hold("UNEXAMINED_BINARY_PART")
+                # A signature is a candidate only. Without a relationship, never infer a filing.
+                if entry.file_size <= MAX_PART and read(entry, MAX_PART).startswith(OLE):
+                    hold("UNLINKED_OLE_CONTAINER")
 
 
 # Format hints select a bounded inspection, never a positive native text-reading result.
@@ -952,15 +1435,31 @@ def _child(parent, part, name, fmt, payload):
                         parent.root or parent.occurrence_id, parent.depth + 1)
 
 
+# Keep review candidates as separate measured filings, including those inside another attachment.
+def _review_flags(name, fmt, size):
+    """Classify known exceptions without following links or treating them as exclusions."""
+    flags = set()
+    literal = (name or "").casefold()
+    if (literal in ("thumbs.db", ".ds_store", "desktop.ini") or literal.startswith("~$")
+            or literal.endswith(".tmp") or fmt == "tmp"):
+        flags.add("SYSTEM_OR_TEMPORARY")
+    if literal.endswith((".lnk", ".url", ".website", ".webloc")) or fmt in ("lnk", "url", "website", "webloc"):
+        flags.add("EXTERNAL_REFERENCE")
+    if not size:
+        flags.add("EMPTY_FILE")
+    return flags
+
+
 # Project observations before the final capture exists; never invent an intake or review date.
 def discover_attachments(root, data):
     """Return measured filings and controlled gaps, not a completeness or processing decision."""
     filings = [root]
     gaps = {}
     remaining = MAX_TOTAL
+    deadline = monotonic() + PARSER_SECONDS
 
     # Each descent resets native MIME numbering but shares the root's entire output budget.
-    def visit(parent, fmt, raw, depth):
+    def visit(parent, fmt, raw, depth, *, office_object=False):
         """Keep successful siblings on gaps; a hard resource stop ends the whole walk."""
         nonlocal remaining
 
@@ -969,21 +1468,23 @@ def discover_attachments(root, data):
             """Bind an inspection gap to its restricted occurrence."""
             gaps.setdefault(parent.occurrence_id, set()).add(code)
 
-        if not raw:
-            hold("EMPTY_FILE")
+        flags = _review_flags(parent.name, fmt, parent.size)
+        if flags:
+            gaps[parent.occurrence_id] = flags
             return
         if fmt == "eml":
             parts = _mime_parts(raw, hold)
         elif fmt in ("docx", "xlsx"):
             parts = _office_parts(raw, fmt, hold)
+        elif fmt in ("msg", "pdf") or (fmt == "ole" and office_object):
+            parts = _isolated_parts(fmt, raw, hold, deadline, MAX_PARTS + 1 - len(filings), remaining)
         elif fmt == "txt":
             if (b"\0" in raw or raw.startswith((b"%PDF-", b"PK\x03\x04", OLE))
                     or re.search(rb"(?im)^(mime-version|content-type|content-disposition):", raw)):
                 hold("AMBIGUOUS_TEXT")
             return
         else:
-            hold({"msg": "UNSUPPORTED_MSG", "pdf": "UNEXAMINED_PDF",
-                  "ole": "UNEXAMINED_OLE"}.get(fmt, "UNEXAMINED_FORMAT"))
+            hold("UNEXAMINED_OLE" if fmt == "ole" else "UNEXAMINED_FORMAT")
             return
         try:
             for part, name, kind, payload in parts:
@@ -1004,19 +1505,17 @@ def discover_attachments(root, data):
                 child_fmt = _format(name, kind, payload)
                 child = _child(parent, part, name, child_fmt, payload)
                 filings.append(child)
-                visit(child, child_fmt, payload, depth + 1)
+                visit(child, child_fmt, payload, depth + 1, office_object=fmt in ("docx", "xlsx"))
         except (BadZipFile, ZlibError, MessageError, ET.ParseError, ValueError, LookupError, EOFError, OverflowError,
                 RecursionError, NotImplementedError):
             hold("PARSE_FAILED")
 
     if root.size > MAX_ROOT:
-        gaps[root.occurrence_id] = {"ROOT_SIZE_LIMIT"}
+        gaps[root.occurrence_id] = {"ROOT_SIZE_LIMIT"} | _review_flags(root.name, root.fmt, root.size)
     else:
         if type(data) is not bytes or len(data) != root.size:
             raise ValueError("Inconsistent measured root.")
         verify_sha256(data, root.digest)
-        if root.name.lower() in ("thumbs.db", ".ds_store", "desktop.ini") or root.name.startswith("~$") or root.fmt == "tmp":
-            return filings, {root.occurrence_id: {"SYSTEM_OR_TEMPORARY"}}
         try:
             visit(root, root.fmt, data, 0)
         except _Limit as stop:
@@ -1200,6 +1699,13 @@ def prepare_capture(context, case_id, history, tracker, observation, root, check
     previous, (old, old_edges, _) = current_capture(history, context, case_id, tracker)
     docs, edges, gaps = observation
     confirm_removals(root, old, docs, check)
+    # A reader outage must not turn a known child of unchanged bytes into a deletion.
+    for key, edge in old_edges.items():
+        parent = edge.ParentOccurrenceID
+        if parent in docs and docs[parent]["ContentHash"] == old[parent].ContentHash:
+            if (key not in edges or edge_value(edges[key]) != edge_value(edge)
+                    or docs[key]["ContentHash"] != old[key].ContentHash):
+                raise _LocalFileChange('Attachment changed under an unchanged parent')
     predecessor = history[2][previous, "header"].PreviousCaptureID if previous else None
     replay = previous is not None and snapshot_id(context, case_id, predecessor, *observation) == previous
     capture = previous if replay else snapshot_id(context, case_id, previous, *observation)
@@ -1360,7 +1866,8 @@ def persist_originals(case_id, context, selection):
     except _LocalFileChange as error:
         if error.args in (('File size changed before reading',), ('File changed while reading',),
                           ('File modification time unavailable',), ('Listing and mount times differ',),
-                          ('File newer than the cutoff',), ('Originals changed during the scan',)):
+                          ('File newer than the cutoff',), ('Originals changed during the scan',),
+                          ('Attachment changed under an unchanged parent',)):
             local_reason = error.args[0]
         outcome = 'TECHNICAL_FAILURE'
     except PermissionError:
@@ -1440,10 +1947,29 @@ def locate_inventory_failure(position):
 # ## Run and review the result
 # - **Cases:** One final summary reports `Total`, `Saved`, `Replayed`, `Failed`, `NeedsReconciliation` and `NotAttempted` as integer counts. Incomplete runs raise a controlled error after the summary.
 # - **Originals:** `Discovered`, `New`, `Changed`, `Unchanged`, `Removed` and `Duplicates` count roots in confirmed cases. Duplicate counts are extra equal-content paths within each case.
-# - **Attachments:** `Attachments` counts observed parts. `AttachmentGaps` counts affected filings. `AttachmentGapReasons` groups unresolved checks by code; a filing may have several. `DocumentRows`, `EdgeRows` and `MembershipRows` count new physical rows. Inventory success is not completeness.
+# - **Attachments:** `Attachments` counts observed parts. `AttachmentGaps` counts affected filings. `AttachmentGapReasons` groups unresolved checks by code; a filing may have several. `AttachmentReview` groups affected filings by action, not missing documents. `DocumentRows`, `EdgeRows` and `MembershipRows` count new physical rows. Inventory success is not completeness.
 # - **Failures:** Positions start at one in the requested order. Review only the latest run privately. After correcting a confirmed no-write failure, enter the exact case text and run again. Never retry by position or retry an uncertain write.
 
 # CELL ********************
+
+# Keep the raw reason in membership. Never use a review suggestion as an exclusion or grant.
+def _review_action(code):
+    """Group controlled gap codes by the next review, not by inferred evidence."""
+    if code in ("EXTERNAL_REFERENCE", "SYSTEM_OR_TEMPORARY", "EMPTY_FILE"):
+        return {"EXTERNAL_REFERENCE": "CustodianLinkReview", "SYSTEM_OR_TEMPORARY": "ClassifyFiling",
+                "EMPTY_FILE": "ConfirmOriginal"}[code]
+    if code.endswith(("_LIMIT", "_TIMEOUT")):
+        return "ReviewResourceLimit"
+    if code in ("PARSE_FAILED", "ENCRYPTED", "ENCRYPTED_OR_LEGACY", "MSG_ATTACHMENT_MISMATCH"):
+        return "VerifyReadableOriginal"
+    if "MSG" in code:
+        return "ReviewOutlookStorage"
+    if "PDF" in code:
+        return "ReviewPdfContainer"
+    if "OLE" in code or code == "UNEXAMINED_BINARY_PART":
+        return "ReviewOfficeObject"
+    return "ReviewFormatOrStructure"
+
 
 # Both interactive selections use exactly the same SQL, byte measurement and storage path.
 def interactive_inventory(value):
@@ -1456,6 +1982,7 @@ def interactive_inventory(value):
                   SourceTransfer="Unverified", Sealed=False)
     failures = []
     gap_counts = {}
+    actions = {}
     position = None
     try:
         context = supervised_context()
@@ -1471,7 +1998,10 @@ def interactive_inventory(value):
                 replay, changes, gaps = persist_originals(case_id, context, selection)
             except _ConfirmedNoWrite as error:
                 result["Failed"] += 1
-                failures.append({"Position": position, "Reason": error.args[0], "Action": "Check files and rerun by CaseID"})
+                action = ("Verify attachment readers before rerunning by CaseID"
+                          if error.args[0] == "Attachment changed under an unchanged parent"
+                          else "Check files and rerun by CaseID")
+                failures.append({"Position": position, "Reason": error.args[0], "Action": action})
                 _inventory_failures.items[position] = case_id
                 continue
             for name, count in changes.items():
@@ -1479,6 +2009,8 @@ def interactive_inventory(value):
             for reasons in gaps.values():
                 for code in reasons.split(";"):
                     gap_counts[code] = gap_counts.get(code, 0) + 1
+                for action in {_review_action(code) for code in reasons.split(";")}:
+                    actions[action] = actions.get(action, 0) + 1
             result["Replayed" if replay else "Saved"] += 1
     except (AttributeError, ImportError, LookupError, NameError, TypeError, ValueError, RuntimeError, OSError,
             OverflowError, PySparkException, Py4JError, EOFError, KeyboardInterrupt) as error:
@@ -1495,6 +2027,7 @@ def interactive_inventory(value):
                                     else "Examined" if result["Discovered"] else "NoOriginals")
     if gap_counts:
         result["AttachmentGapReasons"] = dict(sorted(gap_counts.items()))
+        result["AttachmentReview"] = dict(sorted(actions.items()))
     if failures:
         result["Failures"] = failures
     print(json.dumps(result))
