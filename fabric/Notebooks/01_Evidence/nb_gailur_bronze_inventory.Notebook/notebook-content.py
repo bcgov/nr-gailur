@@ -566,6 +566,7 @@ def persist_capture(session, targets, history, changes, key, stamp, receipt, vie
 # - **Scope:** Attachment inventory only. No installation, message body extraction, external lookups or active content. Verify the approved runtime with synthetic files before use.
 # - **Email:** Inspect MIME attachments and nested messages using their original decoded bytes. Retain native part IDs, immediate parents, outer root, depth and each part's own name when known.
 # - **Outlook:** Inspect Unicode IPM.Note messages. A standalone attached MSG is a file. An embedded message is a non-file parent with its own native slot and immediate children. Never export it or assign its children to the outer message.
+# - **Attachment encoding:** Accept absent encoding or a zero-length declaration with a matching empty stream. Nonempty, missing or conflicting encoding metadata requires review. Never infer or decode an unknown encoding.
 # - **Measurements:** Only `embedded_message` rows with format `msg` and contract version `2` have both hash and size null. Their versions follow the outer file version. Version `1` files and attachments still require both values.
 # - **Gaps:** Missing, ambiguous or unsupported storage stays unresolved. Retain valid siblings. Storage is not an empty file, an extraction result or proof of complete correspondence.
 # - **PDF:** Inspect reachable file specifications, not page text. Classic references and raw or single Flate streams only. Encrypted, malformed or unexamined items require review.
@@ -574,6 +575,7 @@ def persist_capture(session, targets, history, changes, key, stamp, receipt, vie
 # - **Limits:** Stream SHA-256 for every original. Inspect at most 8 MiB per original, 4 MiB per part and 16 MiB of parts per root, up to four levels and 128 parts. Keep only metadata and controlled gaps.
 # - **Office limits:** At most 1,024 ZIP members, 2,048 relationships and 16 MiB inflated per package. Unmatched embedded members are partial observations. Invalid or missing relationships are gaps.
 # - **Optional readers:** Use Python 3.11 or newer with child processes, `pypdf==7.4.2` for PDF and `olefile==0.47` for compound files. Readers share a ten-second deadline per original. Missing readers and timeouts leave gaps.
+# - **PDF checks:** Verify the isolated reader as well as the notebook session. `UNEXAMINED_PDF` can mean a missing or mismatched reader. `UNEXAMINED_PDF_XREF` means an unsupported cross-reference structure.
 # - **Reruns:** Newly discovered parts or changed coverage can create a capture without changing originals. If a previously measured child disappears or changes under identical parent bytes, no new capture is saved for that case. Check the readers before retrying.
 # - **Review:** Keep system, temporary, empty, oversized and unknown files for restricted review. Resolve linked records separately through the custodian. Do not infer missing content, delete originals or mark evidence complete.
 
@@ -740,9 +742,14 @@ def inspect_msg(raw, part_limit, count_limit, total_limit, *, depth_limit=4):
                         or storage.get_size(list(binary)) != props.get(0x37010102)):
                     gaps.add("MSG_ATTACHMENT_MISMATCH")
                     return
-                if 0x37020102 in props:
-                    gaps.add("UNSUPPORTED_MSG_ENCODING")
-                    return
+                # PidTagAttachEncoding is binary metadata, not the payload. Accept an explicit
+                # empty value only if both the declaration and the native stream prove it.
+                encoding = folder + ("__substg1.0_37020102",)
+                if 0x37020102 in props or encoding in streams or encoding in folders:
+                    if (props.get(0x37020102) != 0 or encoding not in streams or encoding in folders
+                            or storage.get_size(list(encoding)) != 0):
+                        gaps.add("UNSUPPORTED_MSG_ENCODING")
+                        return
                 name = None
                 for tag in (0x3707001F, 0x3704001F):
                     if folder + (f"__substg1.0_{tag:08X}",) in streams and tag not in props:
@@ -2042,6 +2049,7 @@ def locate_inventory_failure(position):
 # - **Cases:** One final summary reports `Total`, `Saved`, `Replayed`, `Failed`, `NeedsReconciliation` and `NotAttempted` as integer counts. Incomplete runs raise a controlled error after the summary.
 # - **Originals:** `Discovered`, `New`, `Changed`, `Unchanged`, `Removed` and `Duplicates` count roots in confirmed cases. Duplicate counts are extra equal-content paths within each case.
 # - **Attachments:** `Attachments` counts observed parts including embedded message parents. `AttachmentGaps` counts affected filings. `AttachmentGapReasons` groups unresolved checks by code; a filing may have several. `AttachmentReview` groups affected filings by action, not missing documents. `DocumentRows`, `EdgeRows` and `MembershipRows` count new physical rows. Inventory success is not completeness.
+# - **History:** Review gaps only for the confirmed capture membership. Its document and edge pointers can refer to older physical rows. Do not combine historical reasons or interpret zero new rows as zero attachments.
 # - **Failures:** Positions start at one in the requested order. Review only the latest run privately. After correcting a confirmed no-write failure, enter the exact case text and run again. Never retry by position or retry an uncertain write.
 
 
