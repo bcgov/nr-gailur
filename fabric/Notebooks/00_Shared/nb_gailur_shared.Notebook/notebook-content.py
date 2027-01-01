@@ -2053,6 +2053,8 @@ def discovery_tracker(store: ExecutionDatabase, attempt: RegistrationAttempt | N
 
 # ## 11. Bronze inventory records
 # - **Inputs:** Use the authorized case, exact relative paths and measured Bronze versions. Each path is a distinct filing.
+# - **Files:** Version `1` inventory records require a SHA-256 hash and byte count. The extraction contracts still require original file bytes.
+# - **Embedded Outlook messages:** Only `embedded_message` records in format `msg` and version `2` carry null hash and size together. Identify storage by its parent slot chain and the outer document version. It is not a standalone file.
 # - **Scope:** Use the direct interactive identity and existing storage permissions. Eligibility, discovery and technical receipts never grant access.
 # - **Readback:** Compare every typed inventory row and attachment edge by key. Stop on missing, extra or changed rows.
 # - **Limits:** A Bronze baseline is not source reconciliation. An empty edge projection does not prove there are no attachments.
@@ -2082,8 +2084,8 @@ class DocumentInventory:
     OriginalFileName: str | None
     SourceRole: str
     DocumentStatus: str
-    ContentHash: str
-    SizeBytes: int
+    ContentHash: str | None
+    SizeBytes: int | None
     FileFormat: str
     ExpectedReader: str
     RecordCategory: str
@@ -2113,6 +2115,70 @@ class AttachmentHierarchy:
     Depth: int
 
 
+# Physical nullability is not permission to omit the measurements of a file.
+def validate_inventory_document(row: DocumentInventory) -> None:
+    """Accept the null pair only for non-file Outlook storage; byte-backed records remain unchanged."""
+    if row.ArtifactType == "embedded_message":
+        if (row.ContractVersion != "2" or row.FileFormat != "msg" or row.ContentHash is not None
+                or row.SizeBytes is not None or row.SourceRole != "original" or row.SourceModifiedAt is not None
+                or row.DocumentID != bronze_reference("document", row.OccurrenceID)):
+            raise ValueError("Invalid embedded message record.")
+    else:
+        if row.ContractVersion != "1" or type(row.SizeBytes) is not int or not 0 <= row.SizeBytes < 2**63:
+            raise ValueError("Invalid file measurements.")
+        _hash(row.ContentHash)
+
+
+# A storage belongs to the exact outer version, never to an exported or reconstructed message.
+def verify_storage_links(documents, edges) -> None:
+    """Require scoped, consecutive native edges from every storage to a byte-backed root."""
+    for key, row in documents.items():
+        if row.ArtifactType != "embedded_message":
+            continue
+        edge = edges.get(key)
+        if edge is None:
+            raise ValueError("Missing embedded message edge.")
+        root = documents.get(edge.RootOccurrenceID)
+        parent = documents.get(edge.ParentOccurrenceID)
+        if (not root or not parent or root.ArtifactType != "file" or root.OccurrenceID in edges
+                or root.OccurrenceID != bronze_reference("filing", root.CaseID, root.OriginalRelativePath)
+                or parent.FileFormat != "msg" or type(edge.AttachmentID) is not str
+                or not re.fullmatch(r"msg:[0-9A-F]{8}", edge.AttachmentID)
+                or type(edge.Depth) is not int or not 1 <= edge.Depth <= 4
+                or root.DocumentID != bronze_reference("document", root.CaseID, root.OriginalRelativePath)
+                or root.DocumentVersionID != bronze_reference("version", root.DocumentID, root.ContentHash)
+                or row.DocumentVersionID != bronze_reference("storage-version", row.DocumentID, root.DocumentVersionID)):
+            raise ValueError("Invalid embedded message version or slot.")
+        current = row
+        for depth in range(edge.Depth, 0, -1):
+            link = edges.get(current.OccurrenceID)
+            if (not link or link.Depth != depth or link.RootOccurrenceID != root.OccurrenceID
+                    or link.ChildOccurrenceID != current.OccurrenceID
+                    or link.ParentOccurrenceID not in documents
+                    or current.OccurrenceID != bronze_reference("part", link.ParentOccurrenceID, link.AttachmentID)
+                    or current.OriginalRelativePath != root.OriginalRelativePath
+                    or (current.CaseID, current.EvidenceCaptureID) != (root.CaseID, root.EvidenceCaptureID)
+                    or (link.CaseID, link.EvidenceCaptureID) != (root.CaseID, root.EvidenceCaptureID)):
+                raise ValueError("Invalid embedded message lineage.")
+            current = documents[link.ParentOccurrenceID]
+        if current != root:
+            raise ValueError("Invalid embedded message root.")
+    for edge in edges.values():
+        parent = documents.get(edge.ParentOccurrenceID)
+        if not parent or parent.ArtifactType != "embedded_message":
+            continue
+        child = documents.get(edge.ChildOccurrenceID)
+        outer = edges[parent.OccurrenceID]
+        if (not child or type(edge.AttachmentID) is not str or not re.fullmatch(r"msg:[0-9A-F]{8}", edge.AttachmentID)
+                or child.ArtifactType not in ("attachment", "embedded_message")
+                or child.OccurrenceID != bronze_reference("part", parent.OccurrenceID, edge.AttachmentID)
+                or child.OriginalRelativePath != parent.OriginalRelativePath
+                or (child.CaseID, child.EvidenceCaptureID) != (parent.CaseID, parent.EvidenceCaptureID)
+                or (edge.CaseID, edge.EvidenceCaptureID) != (parent.CaseID, parent.EvidenceCaptureID)
+                or edge.RootOccurrenceID != outer.RootOccurrenceID or edge.Depth != outer.Depth + 1 or edge.Depth > 4):
+            raise ValueError("Invalid child of embedded message.")
+
+
 # Compare every stored value by key. Order is immaterial, but duplicate rows never match.
 def verify_inventory_pair(expected_documents, expected_edges, documents, attachments) -> None:
     """Verify two independent typed reads, without implying any source or attachment coverage."""
@@ -2126,11 +2192,14 @@ def verify_inventory_pair(expected_documents, expected_edges, documents, attachm
         for row in received:
             if type(row) is not kind or row != remaining.pop(getattr(row, key), None):
                 raise ValueError("Duplicate, changed or unexpected Bronze row.")
-            if ((kind is AttachmentHierarchy and type(row.Depth) is not int)
-                    or (kind is DocumentInventory and type(row.SizeBytes) is not int)):
+            if kind is DocumentInventory:
+                validate_inventory_document(row)
+            elif type(row.Depth) is not int or row.Depth < 1:
                 raise ValueError("Invalid Bronze numeric type.")
         if remaining:
             raise ValueError("Missing Bronze rows.")
+    verify_storage_links({row.OccurrenceID: row for row in documents},
+                         {row.ChildOccurrenceID: row for row in attachments})
 
 
 # Call explicitly after loading the shared notebook; a reference run must not emit output.

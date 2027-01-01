@@ -251,6 +251,7 @@ def discover_originals(case_id, context, utils, tracker):
 
 # ## Read version history and capture membership
 # - **Storage:** Require the existing managed Delta tables `dbo.DocumentInventory`, `dbo.AttachmentHierarchy` and `dbo.InventoryCaptureMembership`. No table creation or automatic repair.
+# - **Schema:** Require nullable `ContentHash` (text) and `SizeBytes` (long) together in DocumentInventory. Stop on physical schema differences. This notebook does not migrate a table.
 # - **Versions:** Store only new or changed filings and immediate links. Distinct paths remain separate even with identical bytes. Keep old versions and reuse earlier versions on reversal.
 # - **Membership:** Each changed snapshot links to its predecessor and identifies every observed member, including its exact version and link. A header preserves an empty snapshot. Missing paths leave history intact.
 # - **Readback:** Independently read all three tables, check the membership and reconstruct the exact typed document and attachment sets. Follow the same membership for downstream reads; never filter physical version rows by the latest capture alone.
@@ -375,8 +376,9 @@ def read_history(session, targets, case_id, check):
         indexed = {}
         for row in rows:
             key = (row.EvidenceCaptureID, row.ChildOccurrenceID if kind is AttachmentHierarchy else row.OccurrenceID)
+            if kind is DocumentInventory:
+                validate_inventory_document(row)
             if (row.CaseID != case_id or key in indexed or not all(key)
-                    or (kind is DocumentInventory and type(row.SizeBytes) is not int)
                     or (kind is AttachmentHierarchy and type(row.Depth) is not int)):
                 raise ValueError("Invalid inventory key or type.")
             indexed[key] = row
@@ -440,13 +442,14 @@ def materialize_capture(history, case_id, capture, stamp, receipt):
         parent = documents[edge.ParentOccurrenceID]
         outer = edges.get(edge.ParentOccurrenceID)
         location = (edge.ParentOccurrenceID, edge.AttachmentID)
-        if (location in locations or not edge.AttachmentID or row.ArtifactType != "attachment"
+        if (location in locations or not edge.AttachmentID or row.ArtifactType not in ("attachment", "embedded_message")
                 or row.OriginalRelativePath != parent.OriginalRelativePath
                 or key != bronze_reference("part", *location)
                 or edge.Depth != (outer.Depth + 1 if outer else 1)
                 or edge.RootOccurrenceID != (outer.RootOccurrenceID if outer else parent.OccurrenceID)):
             raise ValueError("Invalid attachment lineage.")
         locations.add(location)
+    verify_storage_links(documents, edges)
     return documents, edges, gaps
 
 
@@ -562,7 +565,9 @@ def persist_capture(session, targets, history, changes, key, stamp, receipt, vie
 # ## Inspect embedded and nested parts
 # - **Scope:** Attachment inventory only. No installation, message body extraction, external lookups or active content. Verify the approved runtime with synthetic files before use.
 # - **Email:** Inspect MIME attachments and nested messages using their original decoded bytes. Retain native part IDs, immediate parents, outer root, depth and each part's own name when known.
-# - **Outlook:** Inspect Unicode IPM.Note by-value streams, including standalone MSG files inside another message. Embedded message storage has no original standalone file bytes. Hold it and its descendants; never export or flatten it.
+# - **Outlook:** Inspect Unicode IPM.Note messages. A standalone attached MSG is a file. An embedded message is a non-file parent with its own native slot and immediate children. Never export it or assign its children to the outer message.
+# - **Measurements:** Only `embedded_message` rows with format `msg` and contract version `2` have both hash and size null. Their versions follow the outer file version. Version `1` files and attachments still require both values.
+# - **Gaps:** Missing, ambiguous or unsupported storage stays unresolved. Retain valid siblings. Storage is not an empty file, an extraction result or proof of complete correspondence.
 # - **PDF:** Inspect reachable file specifications, not page text. Classic references and raw or single Flate streams only. Encrypted, malformed or unexamined items require review.
 # - **Word and Excel:** Follow internal package and object relationships in DOCX and XLSX. Keep each referenced member separately, even when two references point to the same bytes. Never follow external links or run macros.
 # - **Office objects:** Inspect only direct Package and embedded Ole10Native streams in Office objects. Unlinked binary parts, other streams and linked objects require review.
@@ -581,6 +586,8 @@ _CONTAINER_SOURCE = r'''"""Inspect one bounded PDF, MSG or Office object for ori
 The parent supplies the format and input, part, count and total limits as arguments,
 the container on stdin and a process deadline. Return JSON via stdout: a list of
 (native ID, optional name, base64 bytes) records and a list of coverage gaps.
+For embedded Outlook storage only, the payload is a tree of parts and local gaps,
+not bytes. The parent supplies the remaining attachment depth for this message.
 No document path, URI or action is followed. This authorizes no writes or processing.
 The parent treats failure or timeout as incomplete; retry only with the same input
 and bounded settings. A successful read does not prove complete coverage.
@@ -601,22 +608,26 @@ class _UnsupportedXref(Exception):
     """Compressed cross references require a separate decompression budget."""
 
 
+class _HeldMessage(Exception):
+    """An unsupported message cannot be a verified storage node."""
+
+
 # Only inspect MS-OXMSG attachment metadata and original by-value binary streams.
-def inspect_msg(raw, part_limit, count_limit, total_limit):
+def inspect_msg(raw, part_limit, count_limit, total_limit, *, depth_limit=4):
     """Observe a strict Unicode IPM.Note subset, never synthesize bytes for an embedded storage."""
     import olefile
 
     if olefile.__version__ != "0.47" or not raw.startswith(olefile.MAGIC):
         return [], ["UNSUPPORTED_MSG"]
-    parts, gaps = [], set()
+    if not 0 <= depth_limit <= 4 or not 0 <= count_limit <= 128:
+        raise ValueError("Invalid message budget.")
     with olefile.OleFileIO(BytesIO(raw), raise_defects=olefile.DEFECT_UNSURE) as storage:
         if len(storage.direntries) > 1024:
             return [], ["OLE_DIRECTORY_LIMIT"]
         streams = {tuple(p) for p in storage.listdir()}
         folders = {tuple(p) for p in storage.listdir(streams=False, storages=True)}
-        if any(p[-1].casefold() in ("encryptedpackage", "encryptioninfo") for p in streams):
-            return [], ["ENCRYPTED"]
         metadata_left = 512 * 1024
+        slots = count_limit
 
         # Olefile materializes a stream at open time, so validate size before opening.
         def read(path, limit, *, metadata=True):
@@ -658,31 +669,54 @@ def inspect_msg(raw, part_limit, count_limit, total_limit):
                 raise ValueError("Invalid Unicode message property.")
             return data.decode("utf-16-le")
 
-        try:
-            header, values = properties((), 32)
-            message_class = text((), values, 0x001A001F)
-        except (ValueError, OverflowError):
-            return [], ["UNSUPPORTED_MSG"]
-        if message_class != "IPM.Note":
-            return [], ["ENCRYPTED" if "SMIME" in message_class.upper() else "UNSUPPORTED_MSG"]
-        if (not all(("__nameid_version1.0", "__substg1.0_" + tag) in streams
-                    for tag in ("00020102", "00030102", "00040102"))
-                or not values.get(0x340D0003, 0) & 0x40000 or 0x0E070003 not in values):
-            gaps.add("MSG_METADATA_INCOMPLETE")
-        attachments = sorted(p for p in folders if len(p) == 1 and re.fullmatch(r"__attach_version1\.0_#[0-9A-F]{8}", p[0]))
-        # Attachment Count follows Recipient Count, not the Next Attachment ID at offset 12.
-        count = struct.unpack_from("<I", header, 20)[0]
-        if (count != len(attachments) or values.get(0x0E1B000B, bool(count)) != bool(count)
-                or (0x0E070003 in values and bool(values[0x0E070003] & 0x10) != bool(count))
-                or any(p[0].lower().startswith("__attach") and p[:1] not in attachments for p in streams | folders)):
-            gaps.add("MSG_ATTACHMENT_MISMATCH")
-        if len(attachments) > count_limit:
-            gaps.add("PART_COUNT_LIMIT")
-        for folder in attachments[:count_limit]:
+        # Each storage has its own native slot namespace, but every level spends the same budgets.
+        def walk(base, depth):
+            """Read immediate attachments, validating the shorter embedded header before accepting a node."""
+            nonlocal slots
+            parts, gaps = [], set()
+            level = len(base)
+            local = {p[level] for p in streams | folders if len(p) > level and p[:level] == base}
+            if any(n.casefold() in ("encryptedpackage", "encryptioninfo") for n in local):
+                raise _HeldMessage("ENCRYPTED")
+            header, values = properties(base, 24 if base else 32)
+            message_class = text(base, values, 0x001A001F)
+            if message_class != "IPM.Note":
+                raise _HeldMessage("ENCRYPTED" if "SMIME" in message_class.upper() else "UNSUPPORTED_MSG")
+            if ((not base and not all(("__nameid_version1.0", "__substg1.0_" + tag) in streams
+                                     for tag in ("00020102", "00030102", "00040102")))
+                    or not values.get(0x340D0003, 0) & 0x40000 or 0x0E070003 not in values):
+                gaps.add("MSG_METADATA_INCOMPLETE")
+            children = sorted(base + (n,) for n in local if re.fullmatch(r"__attach_version1\.0_#[0-9A-F]{8}", n)
+                              and base + (n,) in folders)
+            # Attachment Count follows Recipient Count, not the Next Attachment ID at offset 12.
+            count = struct.unpack_from("<I", header, 20)[0]
+            if (count != len(children) or values.get(0x0E1B000B, bool(count)) != bool(count)
+                    or (0x0E070003 in values and bool(values[0x0E070003] & 0x10) != bool(count))
+                    or any(n.lower().startswith("__attach") and base + (n,) not in children for n in local)):
+                gaps.add("MSG_ATTACHMENT_MISMATCH")
+            if children and depth == depth_limit:
+                gaps.add("DEPTH_LIMIT")
+                return [], sorted(gaps)
+            for folder in children:
+                if not slots:
+                    gaps.add("PART_COUNT_LIMIT")
+                    break
+                slots -= 1
+                slot(folder, depth, parts, gaps)
+            return parts, sorted(gaps)
+
+        # Only method one has file bytes. A method-five storage is never exported or flattened.
+        def slot(folder, depth, parts, gaps):
+            """Retain valid siblings on malformed data, and attribute failures to their owning message."""
+            nonlocal total_limit
+            method = None
             try:
                 _, props = properties(folder, 8)
                 method = props.get(0x37050003)
-                if props.get(0x0E210003) != int(folder[0][-8:], 16):
+                number = folder[-1][-8:]
+                key = "msg:" + number
+                mismatch = props.get(0x0E210003) != int(number, 16)
+                if mismatch:
                     gaps.add("MSG_ATTACHMENT_MISMATCH")
                 binary = folder + ("__substg1.0_37010102",)
                 obj = folder + ("__substg1.0_3701000D",)
@@ -691,34 +725,24 @@ def inspect_msg(raw, part_limit, count_limit, total_limit):
                     gaps.add("MSG_ATTACHMENT_MISMATCH")
                 if method in (2, 3, 4, 7):
                     gaps.add("EXTERNAL_REFERENCE")
-                    continue
+                    return
                 if method == 5:
-                    # Storage has no standalone MSG octets. Do not flatten descendants onto this parent.
-                    gaps.add("NESTED_MSG_STORAGE")
-                    if obj not in folders or props.get(0x3701000D) != 0xFFFFFFFF:
-                        gaps.add("MSG_ATTACHMENT_MISMATCH")
-                    if obj not in folders:
-                        continue
-                    children = sum(len(p) == 3 and p[:2] == obj and p[2].startswith("__attach") for p in folders)
-                    if children:
-                        gaps.add("NESTED_MSG_CONTENT_UNRESOLVED")
-                    nested, _ = properties(obj, 24)
-                    nested_count = struct.unpack_from("<I", nested, 20)[0]
-                    if nested_count != children:
-                        gaps.add("MSG_ATTACHMENT_MISMATCH")
-                    if nested_count:
-                        gaps.add("NESTED_MSG_CONTENT_UNRESOLVED")
-                    continue
-                if method != 1:
+                    if (mismatch or obj not in folders or obj in streams or binary in streams or 0x37010102 in props
+                            or props.get(0x3701000D) != 0xFFFFFFFF):
+                        gaps.update(("NESTED_MSG_STORAGE", "MSG_ATTACHMENT_MISMATCH"))
+                        if any(p[:-1] == obj and p[-1].startswith("__attach") for p in folders):
+                            gaps.add("NESTED_MSG_CONTENT_UNRESOLVED")
+                        return
+                elif method != 1:
                     gaps.add("UNEXAMINED_OLE" if method == 6 else "UNSUPPORTED_MSG_METHOD")
-                    continue
-                if (binary not in streams or obj in folders or obj in streams or 0x3701000D in props
+                    return
+                elif (binary not in streams or obj in folders or obj in streams or 0x3701000D in props
                         or storage.get_size(list(binary)) != props.get(0x37010102)):
                     gaps.add("MSG_ATTACHMENT_MISMATCH")
-                    continue
+                    return
                 if 0x37020102 in props:
                     gaps.add("UNSUPPORTED_MSG_ENCODING")
-                    continue
+                    return
                 name = None
                 for tag in (0x3707001F, 0x3704001F):
                     if folder + (f"__substg1.0_{tag:08X}",) in streams and tag not in props:
@@ -726,21 +750,35 @@ def inspect_msg(raw, part_limit, count_limit, total_limit):
                     if tag in props:
                         try:
                             name = text(folder, props, tag) or None
-                        except ValueError:
+                        except (ValueError, OverflowError):
                             gaps.add("INVALID_PART_NAME")
                         break
                 else:
                     if any(t in props for t in (0x3707001E, 0x3704001E)):
                         gaps.add("INVALID_PART_NAME")
-                data = read(binary, min(part_limit, total_limit), metadata=False)
-                total_limit -= len(data)
-                parts.append(("msg:" + folder[0].split("#")[1], name, base64.b64encode(data).decode("ascii")))
+                if method == 5:
+                    children, unresolved = walk(obj, depth + 1)
+                    parts.append((key, name, {"parts": children, "gaps": unresolved}))
+                else:
+                    data = read(binary, min(part_limit, total_limit), metadata=False)
+                    total_limit -= len(data)
+                    parts.append((key, name, base64.b64encode(data).decode("ascii")))
+            except _HeldMessage as held:
+                gaps.update(("NESTED_MSG_STORAGE", str(held)))
             except OverflowError:
                 gaps.add("MSG_SIZE_LIMIT")
                 # A rejected stream spent no payload budget. Later slots still share all limits.
             except (ValueError, OSError, struct.error):
                 gaps.add("MSG_ATTACHMENT_MISMATCH")
-    return parts, sorted(gaps)
+                if method == 5:
+                    gaps.add("NESTED_MSG_STORAGE")
+
+        try:
+            return walk((), 0)
+        except _HeldMessage as held:
+            return [], [str(held)]
+        except (ValueError, OverflowError):
+            return [], ["UNSUPPORTED_MSG"]
 
 
 # An Ole10Native label can be a filename; the following source and temporary paths never are.
@@ -992,11 +1030,11 @@ if __name__ == "__main__":
     logging.basicConfig(format="%(levelname)s", force=True)
     try:
         reader = {"pdf": inspect_pdf, "ole": inspect_office_object, "msg": inspect_msg}[sys.argv[1]]
-        limit, part, count, total = map(int, sys.argv[2:])
+        limit, part, count, total, depth = map(int, sys.argv[2:])
         data = sys.stdin.buffer.read(limit + 1)
         if len(data) > limit:
             raise ValueError("Oversize input.")
-        result = reader(data, part, count, total)
+        result = reader(data, part, count, total, depth_limit=depth) if reader is inspect_msg else reader(data, part, count, total)
     except ImportError:
         result = [], ["READER_UNAVAILABLE"]
     sys.stdout.buffer.write(json.dumps(result, separators=(",", ":")).encode("ascii"))
@@ -1051,7 +1089,7 @@ class _Limit(Exception):
 
 
 # The worker receives only bounded bytes on stdin. Never place evidence or a name on the command line.
-def _isolated_parts(fmt, data, hold, deadline, count, remaining):
+def _isolated_parts(fmt, data, hold, deadline, count, remaining, depth):
     """Use only the built-in reader source and local optional libraries; hold on timeout or absence."""
     unavailable = {"pdf": "UNEXAMINED_PDF", "msg": "UNSUPPORTED_MSG", "ole": "UNEXAMINED_OLE"}[fmt]
     if find_spec("pypdf" if fmt == "pdf" else "olefile") is None:
@@ -1068,7 +1106,7 @@ def _isolated_parts(fmt, data, hold, deadline, count, remaining):
         raise _Limit("PARSER_TIMEOUT")
     try:
         run = subprocess.run([sys.executable, "-B", "-P", "-c", _CONTAINER_SOURCE, fmt, str(MAX_ROOT),
-                              str(MAX_PART), str(count), str(remaining)], input=data, capture_output=True,
+                              str(MAX_PART), str(count), str(remaining), str(MAX_DEPTH - depth)], input=data, capture_output=True,
                              timeout=timeout)
     except subprocess.TimeoutExpired:
         raise _Limit("PARSER_TIMEOUT") from None
@@ -1081,7 +1119,20 @@ def _isolated_parts(fmt, data, hold, deadline, count, remaining):
     parts, gaps = json.loads(run.stdout)
     for code in gaps:
         hold(unavailable if code == "READER_UNAVAILABLE" else code)
+    yield from _worker_parts(fmt, parts)
+
+
+# A storage keeps its own children and findings. It must never enter the base64 file decoder.
+def _worker_parts(fmt, parts):
+    """Decode original streams and retain the native hierarchy of embedded Outlook messages."""
     for part, name, encoded in parts:
+        if type(encoded) is dict:
+            if (fmt != "msg" or not re.fullmatch(r"msg:[0-9A-F]{8}", part)
+                    or encoded.keys() != {"parts", "gaps"} or type(encoded["parts"]) is not list
+                    or type(encoded["gaps"]) is not list):
+                raise ValueError("Invalid message storage.")
+            yield part, name, "embedded_message", encoded
+            continue
         payload = b64decode(encoded, validate=True)
         kind = "application/octet-stream"
         if part == "ole:Package" and payload.startswith(b"PK\x03\x04"):
@@ -1434,13 +1485,14 @@ class _Observation:
     relative: str
     name: str | None
     fmt: str
-    size: int
+    size: int | None
     modified: datetime | None
-    digest: str
+    digest: str | None
     parent: str | None = None
     part: str | None = None
     root: str | None = None
     depth: int = 0
+    storage: bool = False
 
 
 # A stable parent and native part ID identify the occurrence independently of the case snapshot.
@@ -1461,7 +1513,7 @@ def _review_flags(name, fmt, size):
         flags.add("SYSTEM_OR_TEMPORARY")
     if literal.endswith((".lnk", ".url", ".website", ".webloc")) or fmt in ("lnk", "url", "website", "webloc"):
         flags.add("EXTERNAL_REFERENCE")
-    if not size:
+    if size == 0:
         flags.add("EMPTY_FILE")
     return flags
 
@@ -1485,15 +1537,19 @@ def discover_attachments(root, data):
             gaps.setdefault(parent.occurrence_id, set()).add(code)
 
         flags = _review_flags(parent.name, fmt, parent.size)
-        if flags:
+        if flags and not parent.storage:
             gaps[parent.occurrence_id] = flags
             return
-        if fmt == "eml":
+        if parent.storage:
+            for code in flags.union(raw["gaps"]):
+                hold(code)
+            parts = _worker_parts("msg", raw["parts"])
+        elif fmt == "eml":
             parts = _mime_parts(raw, hold)
         elif fmt in ("docx", "xlsx"):
             parts = _office_parts(raw, fmt, hold)
         elif fmt in ("msg", "pdf") or (fmt == "ole" and office_object):
-            parts = _isolated_parts(fmt, raw, hold, deadline, MAX_PARTS + 1 - len(filings), remaining)
+            parts = _isolated_parts(fmt, raw, hold, deadline, MAX_PARTS + 1 - len(filings), remaining, depth)
         elif fmt == "txt":
             if (b"\0" in raw or raw.startswith((b"%PDF-", b"PK\x03\x04", OLE))
                     or re.search(rb"(?im)^(mime-version|content-type|content-disposition):", raw)):
@@ -1508,9 +1564,6 @@ def discover_attachments(root, data):
                     raise _Limit("DEPTH_LIMIT")
                 if len(filings) > MAX_PARTS:
                     raise _Limit("PART_COUNT_LIMIT")
-                if len(payload) > MAX_PART or len(payload) > remaining:
-                    raise _Limit("PART_SIZE_LIMIT" if len(payload) > MAX_PART else "TOTAL_SIZE_LIMIT")
-                remaining -= len(payload)
                 if name is not None:
                     try:
                         if len(_parts(name)) != 1:
@@ -1518,10 +1571,17 @@ def discover_attachments(root, data):
                     except ValueError:
                         hold("INVALID_PART_NAME")
                         name = None
-                child_fmt = _format(name, kind, payload)
-                child = _child(parent, part, name, child_fmt, payload)
+                if type(payload) is dict and kind == "embedded_message" and fmt == "msg":
+                    child = _Observation(bronze_reference("part", parent.occurrence_id, part), parent.relative,
+                                         name, "msg", None, None, None, parent.occurrence_id, part,
+                                         parent.root or parent.occurrence_id, depth + 1, storage=True)
+                else:
+                    if len(payload) > MAX_PART or len(payload) > remaining:
+                        raise _Limit("PART_SIZE_LIMIT" if len(payload) > MAX_PART else "TOTAL_SIZE_LIMIT")
+                    remaining -= len(payload)
+                    child = _child(parent, part, name, _format(name, kind, payload), payload)
                 filings.append(child)
-                visit(child, child_fmt, payload, depth + 1, office_object=fmt in ("docx", "xlsx"))
+                visit(child, child.fmt, payload, depth + 1, office_object=fmt in ("docx", "xlsx"))
         except (BadZipFile, ZlibError, MessageError, ET.ParseError, ValueError, LookupError, EOFError, OverflowError,
                 RecursionError, NotImplementedError):
             hold("PARSE_FAILED")
@@ -1685,7 +1745,7 @@ def confirm_removals(root, previous, current, check):
         raise _LocalFileChange("Originals changed during the scan")
 
 
-# Keep the scope path stable through edits and each part's own hash, version, nullable name and gaps.
+# Storage identity comes from the outer version and the ordered native slots, never invented bytes.
 def observed_view(case_id, measured, gaps):
     """Build unbound comparison values. Capture and receipt fields are assigned only after measurement."""
     documents, edges = {}, {}
@@ -1694,16 +1754,23 @@ def observed_view(case_id, measured, gaps):
         if key in documents:
             raise ValueError("Duplicate occurrence.")
         document = bronze_reference("document", case_id, item.relative) if not item.parent else bronze_reference("document", key)
+        if item.storage:
+            artifact = "embedded_message"
+            version = bronze_reference("storage-version", document, documents[item.root]["DocumentVersionID"])
+        else:
+            artifact = "attachment" if item.parent else "file"
+            version = bronze_reference("version", document, item.digest)
         documents[key] = dict(
             CaseID=case_id, OccurrenceID=key, DocumentID=document,
-            DocumentVersionID=bronze_reference("version", document, item.digest),
+            DocumentVersionID=version,
             OriginalRelativePath=item.relative, OriginalFileName=item.name, SourceRole="original",
             DocumentStatus="uncertain", ContentHash=item.digest, SizeBytes=item.size, FileFormat=item.fmt,
             ExpectedReader=item.fmt if item.fmt in ("eml", "docx", "xlsx", "pdf") else "unassessed",
-            RecordCategory="unassessed", ArtifactType="attachment" if item.parent else "file",
+            RecordCategory="unassessed", ArtifactType=artifact,
             Classification="unassessed", Sensitivity="restricted", AccessScope="case-restricted",
             Provenance="BronzeOnly-TransferUnverified",
-            SourceModifiedAt=item.modified, DocumentDate=None, EffectiveDate=None, ContractVersion=CONTRACT_VERSION)
+            SourceModifiedAt=item.modified, DocumentDate=None, EffectiveDate=None,
+            ContractVersion="2" if item.storage else CONTRACT_VERSION)
         if item.parent:
             edges[key] = dict(CaseID=case_id, ChildOccurrenceID=key,
                 ParentOccurrenceID=item.parent, AttachmentID=item.part, RootOccurrenceID=item.root, Depth=item.depth)
@@ -1719,9 +1786,16 @@ def prepare_capture(context, case_id, history, tracker, observation, root, check
     # A reader outage must not turn a known child of unchanged bytes into a deletion.
     for key, edge in old_edges.items():
         parent = edge.ParentOccurrenceID
-        if parent in docs and docs[parent]["ContentHash"] == old[parent].ContentHash:
+        # Two null hashes never establish equality. For storage, the outer version pins its content.
+        outer = edge.RootOccurrenceID
+        same_root = outer in docs and docs[outer]["DocumentVersionID"] == old[outer].DocumentVersionID
+        same_parent = (parent in docs and old[parent].ContentHash is not None
+                       and docs[parent]["ContentHash"] == old[parent].ContentHash)
+        if same_root or same_parent:
             if (key not in edges or edge_value(edges[key]) != edge_value(edge)
-                    or docs[key]["ContentHash"] != old[key].ContentHash):
+                    or docs[key]["ArtifactType"] != old[key].ArtifactType
+                    or docs[key]["ContentHash"] != old[key].ContentHash
+                    or docs[key]["SizeBytes"] != old[key].SizeBytes):
                 raise _LocalFileChange('Attachment changed under an unchanged parent')
     predecessor = history[2][previous, "header"].PreviousCaptureID if previous else None
     replay = previous is not None and snapshot_id(context, case_id, predecessor, *observation) == previous
@@ -1733,6 +1807,9 @@ def prepare_capture(context, case_id, history, tracker, observation, root, check
     docs = {key: DocumentInventory(**row, EvidenceCaptureID=capture, IntakeReference=receipt,
                                    CapturedAt=stamp, CutoffAt=stamp) for key, row in docs.items()}
     edges = {key: AttachmentHierarchy(**row, EvidenceCaptureID=capture) for key, row in edges.items()}
+    for row in docs.values():
+        validate_inventory_document(row)
+    verify_storage_links(docs, edges)
     view = docs, edges, gaps
     changes = ({}, {}, {}) if replay else additions(history, case_id, capture, previous, *view)
     if any(len(rows) + len(delta) > _HISTORY_LIMIT for rows, delta in zip(history, changes, strict=True)):
@@ -1964,7 +2041,7 @@ def locate_inventory_failure(position):
 # ## Run and review the result
 # - **Cases:** One final summary reports `Total`, `Saved`, `Replayed`, `Failed`, `NeedsReconciliation` and `NotAttempted` as integer counts. Incomplete runs raise a controlled error after the summary.
 # - **Originals:** `Discovered`, `New`, `Changed`, `Unchanged`, `Removed` and `Duplicates` count roots in confirmed cases. Duplicate counts are extra equal-content paths within each case.
-# - **Attachments:** `Attachments` counts observed parts. `AttachmentGaps` counts affected filings. `AttachmentGapReasons` groups unresolved checks by code; a filing may have several. `AttachmentReview` groups affected filings by action, not missing documents. `DocumentRows`, `EdgeRows` and `MembershipRows` count new physical rows. Inventory success is not completeness.
+# - **Attachments:** `Attachments` counts observed parts including embedded message parents. `AttachmentGaps` counts affected filings. `AttachmentGapReasons` groups unresolved checks by code; a filing may have several. `AttachmentReview` groups affected filings by action, not missing documents. `DocumentRows`, `EdgeRows` and `MembershipRows` count new physical rows. Inventory success is not completeness.
 # - **Failures:** Positions start at one in the requested order. Review only the latest run privately. After correcting a confirmed no-write failure, enter the exact case text and run again. Never retry by position or retry an uncertain write.
 
 
