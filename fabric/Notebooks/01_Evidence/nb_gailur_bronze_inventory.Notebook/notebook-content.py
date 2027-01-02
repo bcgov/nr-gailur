@@ -256,6 +256,7 @@ def discover_originals(case_id, context, utils, tracker):
 # - **Membership:** Each changed snapshot links to its predecessor and identifies every observed member, including its exact version and link. A header preserves an empty snapshot. Missing paths leave history intact.
 # - **Readback:** Independently read all three tables, check the membership and reconstruct the exact typed document and attachment sets. Follow the same membership for downstream reads; never filter physical version rows by the latest capture alone.
 
+
 # CELL ********************
 
 from dataclasses import fields
