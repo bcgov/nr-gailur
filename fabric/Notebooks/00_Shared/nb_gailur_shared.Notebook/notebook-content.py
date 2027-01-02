@@ -1533,6 +1533,7 @@ def track_execution(services, attempt: RegistrationAttempt | _DirectAttempt, sta
 # ## 10. Connect the approved tracking writer
 # - **Target:** `operations_sql_target` takes the direct workspace ID and reads SQL database metadata using SemPy. It returns the host and catalog as text only after one exact `sqldb_gailur_operations` match. Missing, ambiguous or incomplete metadata stops the run.
 # - **Runtime only:** `notebook_discovery_tracker(notebookutils, mode=mode)` uses NotebookUtils to request the SQL resource for the current identity. Requires pyodbc and ODBC Driver 18 for SQL Server. No operator credentials, prompt or fallback.
+# - **Inventory only:** Direct interactive inventory can opt in to one extra pre-start SQL access or procedure-signature read per case after an isolated ODBC timeout. Use the same target and token, wait one second and recheck scope. No retry by default, for discovery, or for any stored procedure.
 # - **Discovery:** Confirm the transactional database, SQL identity and start/end permissions before a direct `interactive` or `pipeline` run. Stop if the token expires soon or expiry is unreadable. Verify the committed result separately. Previously authorized listings keep their explicit references and receipts.
 # - **Other stages:** Bind `SqlExecutionTracker` to the same trusted attempt and exact stage, mode and authorized links. Optional parent, retry, capture, report and section references default to None. Supply a verified receipt reference for success.
 # - **Result:** `track_execution` returns a restricted `ExecutionRun` with text references, UTC times and status after independent readback. A failed or rejected finish writes exactly one controlled error with the outcome. Never call a second logger.
@@ -1664,6 +1665,23 @@ def _notebook_sql_token(utils) -> _SqlToken:
     return _SqlToken(token, claims["exp"])
 
 
+class _SqlPreflightTimeout(RuntimeError):
+    """A driver timeout before the first result of an opted-in preflight SELECT."""
+
+
+# Only the structured driver state can qualify. Mixed diagnostics and chained errors fail closed.
+def _isolated_sql_timeout(error) -> bool:
+    """Never infer a timeout from a message, a generic connection failure or another exception."""
+    if (error.__context__ is not None or error.__cause__ is not None or len(error.args) not in (1, 2)
+            or type(error.args[0]) is not str or error.args[0] not in ("HYT00", "HYT01")):
+        return False
+    if len(error.args) == 1:
+        return True
+    detail = error.args[1]
+    return (type(detail) is str and all(code == error.args[0]
+            for code in re.findall(r"\[([A-Za-z0-9]{5})\]", detail)))
+
+
 # Bind the transactional endpoint and a short-lived SQL audience access token outside business inputs.
 @dataclass(frozen=True, kw_only=True, repr=False)
 class ExecutionDatabase:
@@ -1697,32 +1715,44 @@ class ExecutionDatabase:
                 or not datetime.now(timezone.utc).timestamp() + 30 < self.access_token.expires_on < float("inf")):
             raise PermissionError("Current SQL identity required.")
 
-    # The SQL service authenticates the token; do not trust an unverified identity or audience claim.
-    def verify_discovery_access(self) -> None:
-        """Require the expected catalog, Fabric SQL engine, direct SID and both procedure permissions."""
-        principal = self._principal()
-        row = self._call(
+    # Keep the only eligible read statements fixed. No procedure or caller-supplied SQL may opt in.
+    def _preflight_read(self, *, baseline: bool, before_retry) -> tuple | None:
+        """Repeat a bounded read once only after checking the inventory caller's scope and budget."""
+        statement = (
+            "SELECT COUNT(*) FROM sys.parameters WHERE ((name=N'@BaselineCaptureID' "
+            "AND object_id IN (OBJECT_ID(N'dbo.usp_StartExecution'),OBJECT_ID(N'dbo.usp_EndExecution'))) "
+            "OR (name=N'@PendingCaptureID' AND object_id=OBJECT_ID(N'dbo.usp_StartExecution'))) "
+            "AND CONVERT(uniqueidentifier,SUSER_SID())=CONVERT(uniqueidentifier,?)"
+        ) if baseline else (
             "SELECT DB_NAME(), CONVERT(int, SERVERPROPERTY('EngineEdition')), "
             "CASE WHEN DATALENGTH(SUSER_SID()) = 16 AND CONVERT(uniqueidentifier, SUSER_SID()) "
             "= CONVERT(uniqueidentifier, ?) THEN 1 ELSE 0 END, "
             "HAS_PERMS_BY_NAME('dbo.usp_StartExecution','OBJECT','EXECUTE'), "
-            "HAS_PERMS_BY_NAME('dbo.usp_EndExecution','OBJECT','EXECUTE')", (principal,))
-        if row != (self.database, 12, 1, 1, 1):
+            "HAS_PERMS_BY_NAME('dbo.usp_EndExecution','OBJECT','EXECUTE')")
+        parameters = (self._principal(),)
+        if before_retry is None:
+            return self._call(statement, parameters)
+        try:
+            return self._call(statement, parameters, classify_timeout=True)
+        except _SqlPreflightTimeout:
+            if before_retry(self) is not True or self._principal() != parameters[0]:
+                raise RuntimeError("Preflight retry unavailable.") from None
+        return self._call(statement, parameters)
+
+    # The SQL service authenticates the token; do not trust an unverified identity or audience claim.
+    def verify_discovery_access(self, *, before_retry=None) -> None:
+        """Require the expected catalog, Fabric SQL engine, direct SID and both procedure permissions."""
+        if self._preflight_read(baseline=False, before_retry=before_retry) != (self.database, 12, 1, 1, 1):
             raise PermissionError("SQL discovery access not confirmed.")
 
     # The discovery-only procedure versions cannot finalize a capture resolved after streaming.
-    def verify_baseline_support(self) -> None:
+    def verify_baseline_support(self, *, before_retry=None) -> None:
         """Stop before an inventory start or file access if either procedure is out of date."""
-        row = self._call(
-            "SELECT COUNT(*) FROM sys.parameters WHERE ((name=N'@BaselineCaptureID' "
-            "AND object_id IN (OBJECT_ID(N'dbo.usp_StartExecution'),OBJECT_ID(N'dbo.usp_EndExecution'))) "
-            "OR (name=N'@PendingCaptureID' AND object_id=OBJECT_ID(N'dbo.usp_StartExecution'))) "
-            "AND CONVERT(uniqueidentifier,SUSER_SID())=CONVERT(uniqueidentifier,?)", (self._principal(),))
-        if row != (3,):
+        if self._preflight_read(baseline=True, before_retry=before_retry) != (3,):
             raise PermissionError("Inventory SQL binding unavailable.")
 
     # Bind data as parameters only. A new connection for each read observes committed state.
-    def _call(self, statement: str, parameters: tuple) -> tuple | None:
+    def _call(self, statement: str, parameters: tuple, *, classify_timeout=False) -> tuple | None:
         """Use one bounded ODBC call. Never replay an interrupted call or return driver diagnostics."""
         import struct
         from contextlib import closing
@@ -1737,19 +1767,25 @@ class ExecutionDatabase:
         connection = ("DRIVER={ODBC Driver 18 for SQL Server};"
                       f"SERVER=tcp:{self.server},1433;DATABASE={self.database};"
                       "Encrypt=yes;TrustServerCertificate=no;ConnectRetryCount=0;")
+        waiting = True
         try:
             # The procedures own their transactions. Do not nest them in an ODBC transaction.
             with closing(pyodbc.connect(connection, autocommit=True, timeout=10,
                                          attrs_before={1256: struct.pack("<I", len(token)) + token})) as db:
+                waiting = False
                 db.timeout = 15
                 with closing(db.cursor()) as cursor:
+                    waiting = True
                     cursor.execute(statement, parameters)
                     row = cursor.fetchone()
+                    waiting = False
                     if (row is not None and cursor.fetchone() is not None) or cursor.nextset():
                         raise RuntimeError("Ambiguous tracking result.")
                     return None if row is None else tuple(row)
-        except pyodbc.Error:
+        except pyodbc.Error as error:
             failure = RuntimeError("SQL acknowledgement unavailable. Reconcile manually.")
+            if classify_timeout and waiting and _isolated_sql_timeout(error):
+                failure = _SqlPreflightTimeout("Preflight read timed out.")
         raise failure from None
 
     # This path is only for an authorized existing report with no execution; never call it after an end.
@@ -1986,7 +2022,7 @@ class SqlExecutionTracker:
 
 
 # Acquire a single credential after resolving the target and validating the original direct activity.
-def notebook_execution_store(utils, *, mode: str) -> ExecutionDatabase:
+def notebook_execution_store(utils, *, mode: str, inventory_retry=None) -> ExecutionDatabase:
     """Check the driver, metadata, identity and permissions before creating a technical attempt."""
     import pyodbc
 
@@ -2013,7 +2049,12 @@ def notebook_execution_store(utils, *, mode: str) -> ExecutionDatabase:
     check_binding()
     store = replace(store, access_token=_notebook_sql_token(utils))
     check_binding()
-    store.verify_discovery_access()
+    if inventory_retry is None:
+        store.verify_discovery_access()
+    else:
+        if mode != "interactive":
+            raise PermissionError("Interactive inventory required.")
+        store.verify_discovery_access(before_retry=inventory_retry)
     check_binding()
     return store
 

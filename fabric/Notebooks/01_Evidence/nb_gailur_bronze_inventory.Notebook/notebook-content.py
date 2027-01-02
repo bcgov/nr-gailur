@@ -64,6 +64,7 @@ CaseID = ""
 # - **Source:** Use the same-workspace default `dlh_gailur_bronze` and only the selected case's `Original_Documents`. Keep originals frozen and enforce access at storage.
 # - **Identity:** The current Fabric identity must match the SQL identity. Require the operations database, shared checks, NotebookUtils, SemPy, requests, pyodbc and ODBC Driver 18.
 # - **Interactive:** Verify the current list, identity and scope before one SQL inventory start per case. No separate discovery attempt. Never list the parent cases folder.
+# - **Preflight:** Before tracking starts, allow one extra read per case across the SQL access and procedure checks, only for an isolated ODBC timeout (HYT00 or HYT01). Wait one second and recheck the original activity, selection and token. Do not repeat sign-in, metadata lookup, procedures, file reads or writes.
 # - **Pipeline:** The discovery summary is `Unverified`. `Files`, `Subfolders`, `Bytes` and `PdfNames` are integer totals. Checksums, attachments and completeness are not verified.
 # - **Stop:** Never follow a shortcut or switch identities. An unreadable or unexamined document is not empty evidence.
 
@@ -1621,7 +1622,7 @@ def discover_attachments(root, data):
 # - **Precision:** Require matching milliseconds unless one time is exactly on a whole second. Then require the same second. Neither time may exceed the run start. Both listings and the mounted nanoseconds must stay unchanged.
 # - **Time conflict:** A cached mount may be stale. Keep originals frozen and confirm the listing and mount agree before retrying a confirmed no-write failure.
 # - **Writes:** Confirm the measured capture in SQL before appending any rows. Append versions, links and then membership. Verify independently before marking the technical attempt successful. Exact replay adds no rows.
-# - **Recovery:** Only a confirmed local no-write failure allows the next case. Stop for interrupted tracking or uncertain writes. Never retry automatically or erase history.
+# - **Recovery:** Only a confirmed local no-write failure allows the next case. Stop for interrupted tracking or uncertain writes. Never repeat an attempt automatically or erase history.
 
 
 # CELL ********************
@@ -1867,8 +1868,41 @@ def persist_originals(case_id, context, selection):
             or selection != inventory_selection()):
         raise PermissionError('Not eligible for inventory.')
     targets = history_targets(context)
-    store = notebook_execution_store(utils, mode=mode)
-    store.verify_baseline_support()
+    identity = _inventory_identity(context)
+    retried = False
+
+    # Share one retry across both read-only checks, never across an attempt or a whole case.
+    def before_retry(database):
+        """Keep the original frozen SQL target and token. Recheck selection and scope around the delay."""
+        from time import sleep
+        nonlocal retried
+        if retried:
+            return False
+        retried = True
+        phase = _inventory_failures.phase
+        _inventory_failures.phase = "PreflightRecheck"
+
+        # The same direct activity must still own both the attached lakehouse and the SQL caller.
+        def check_preflight():
+            """Deny expiry, rebinding or a changed ordered selection before another SQL read."""
+            database.require_token()
+            if selection != inventory_selection() or database._principal() != context["userId"]:
+                raise PermissionError("Preflight scope changed.")
+            for live in (supervised_context(), database.runtime.context):
+                if inventory_mode(live) != mode or _inventory_identity(live) != identity or history_targets(live) != targets:
+                    raise PermissionError("Preflight binding changed.")
+
+        check_preflight()
+        sleep(1)
+        check_preflight()
+        _inventory_failures.phase = "SqlAccessRetry" if phase == "SqlSetup" else "SqlProcedureRetry"
+        _inventory_failures.preflight_retries += 1
+        return True
+
+    _inventory_failures.phase = "SqlSetup"
+    store = notebook_execution_store(utils, mode=mode, inventory_retry=before_retry)
+    _inventory_failures.phase = "SqlProcedureCheck"
+    store.verify_baseline_support(before_retry=before_retry)
 
     # Freeze runtime identity while checking configuration before any originals are touched.
     def bound():
@@ -1879,6 +1913,9 @@ def persist_originals(case_id, context, selection):
                 or any(context[k] != current[k] for k in ('userId', 'activityId', 'currentWorkspaceId', 'defaultLakehouseId'))):
             raise PermissionError('Inventory context changed.')
 
+    _inventory_failures.phase = "ScopeCheck"
+    if retried and selection != inventory_selection():
+        raise PermissionError("Pilot selection changed.")
     bound()
     attempt = InventoryAttempt(store=store, mode=mode, principal_id=store._principal(),
                                workspace_id=context['currentWorkspaceId'], activity_id=context['activityId'])
@@ -1887,7 +1924,9 @@ def persist_originals(case_id, context, selection):
     start = ExecutionRun(execution_id=attempt.execution_id, stage='inventory', mode=mode,
         principal_ref=attempt.principal_id, activity_ref=attempt.activity_id, authorization_ref=None,
         started_at=datetime.now(timezone.utc))
+    _inventory_failures.phase = "SqlStart"
     track_execution(tracker, attempt, start)
+    _inventory_failures.phase = "Inventory"
 
     # Check the activity and credential locally between chunks.
     def active():
@@ -1959,9 +1998,12 @@ def persist_originals(case_id, context, selection):
             if read_history(session, targets, case_id, check) != history:
                 raise ValueError('Concurrent change to case history.')
             check('append')
+            _inventory_failures.phase = "PendingBind"
             start = tracker.bind_baseline(capture_id, receipt)
+            _inventory_failures.phase = "WriteReadback"
             stop_reason = 'Pending capture: write or readback uncertain'
         else:
+            _inventory_failures.phase = "ReplayReadback"
             stop_reason = 'Read-only replay could not verify membership and both tables'
         persist_capture(session, targets, history, changes, key, stamp, receipt, view, check)
         check('finish')
@@ -1984,14 +2026,21 @@ def persist_originals(case_id, context, selection):
     else:
         outcome = 'VALIDATED'
     if outcome != 'VALIDATED':
+        # Preserve a lost bind indication: a pending tracker can reject the failure transition itself.
+        prior_phase = _inventory_failures.phase
+        _inventory_failures.phase = {"PendingBind": "PendingBind", "WriteReadback": "WriteFailureFinish",
+                                     "ReplayReadback": "ReplayFailureFinish"}.get(prior_phase, "FailureFinish")
         terminal = track_execution(tracker, attempt, start, outcome=outcome)
+        _inventory_failures.phase = prior_phase
         if (local_reason is not None and terminal.status == 'Failed' and terminal.capture_id is None
                 and terminal.receipt_ref is None and terminal.failure_code == 'TECHNICAL_FAILURE'
                 and selection == inventory_selection()):
             active()
             raise _ConfirmedNoWrite(local_reason)
         raise _InventoryStop(stop_reason)
+    _inventory_failures.phase = "ReplayFinish" if replay else "SuccessFinish"
     tracker.finish_baseline(capture_id, receipt)
+    _inventory_failures.phase = "Summary"
     return replay, counts, view[2]
 
 
@@ -1999,6 +2048,9 @@ def persist_originals(case_id, context, selection):
 class _InventoryFailures:
     # Scope in-memory positions to the original direct activity and caller.
     def __init__(self):
+        """Keep only controlled phase labels and the existing private position lookup."""
+        self.phase = "ScopeCheck"
+        self.preflight_retries = 0
         self.identity = None
         self.items = {}
         self.stopped = False
@@ -2051,6 +2103,8 @@ def locate_inventory_failure(position):
 # - **Originals:** `Discovered`, `New`, `Changed`, `Unchanged`, `Removed` and `Duplicates` count roots in confirmed cases. Duplicate counts are extra equal-content paths within each case.
 # - **Attachments:** `Attachments` counts observed parts including embedded message parents. `AttachmentGaps` counts affected filings. `AttachmentGapReasons` groups unresolved checks by code; a filing may have several. `AttachmentReview` groups affected filings by action, not missing documents. `DocumentRows`, `EdgeRows` and `MembershipRows` count new physical rows. Inventory success is not completeness.
 # - **History:** Review gaps only for the confirmed capture membership. Its document and edge pointers can refer to older physical rows. Do not combine historical reasons or interpret zero new rows as zero attachments.
+# - **Stopped case:** `Phase` is a text checkpoint, not a cause or proof of a commit. `SqlSetup` includes driver, metadata, identity, connection and access checks. `SqlStart`, `PendingBind` and finish phases include acknowledgement and verification. A failure finish can follow partial writes. Zero confirmed totals do not mean zero writes.
+# - **Retry count:** `PreflightRetries` is an integer across the selection, omitted when zero. `PreflightRecheck`, `SqlAccessRetry` and `SqlProcedureRetry` are before start. From `SqlStart` onward an attempt may have been recorded. A stop still requires reconciliation, never an automatic rerun.
 # - **Failures:** Positions start at one in the requested order. Review only the latest run privately. After correcting a confirmed no-write failure, enter the exact case text and run again. Never retry by position or retry an uncertain write.
 
 
@@ -2098,6 +2152,7 @@ def interactive_inventory(value):
         result["Total"] = result["NotAttempted"] = len(requested)
         for position, case_id in enumerate(requested, 1):
             result["NotAttempted"] -= 1
+            _inventory_failures.phase = "ScopeCheck"
             try:
                 replay, changes, gaps = persist_originals(case_id, context, selection)
             except _ConfirmedNoWrite as error:
@@ -2125,8 +2180,11 @@ def interactive_inventory(value):
             result["NeedsReconciliation"] += 1
             _inventory_failures.items[position] = case_id
             reason = error.args[0] if type(error) is _InventoryStop else "Scope or SQL tracking not confirmed"
-            failures.append({"Position": position, "Reason": reason, "Action": "Stop and reconcile before continuing"})
+            failures.append({"Position": position, "Phase": _inventory_failures.phase, "Reason": reason,
+                             "Action": "Stop and reconcile before continuing"})
     result["Status"] = "Stopped" if _inventory_failures.stopped else ("Incomplete" if failures else "InventorySaved")
+    if _inventory_failures.preflight_retries:
+        result["PreflightRetries"] = _inventory_failures.preflight_retries
     result["AttachmentCoverage"] = ("Incomplete" if result["AttachmentGaps"] or failures
                                     else "Examined" if result["Discovered"] else "NoOriginals")
     if gap_counts:
